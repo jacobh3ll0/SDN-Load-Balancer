@@ -1,0 +1,105 @@
+'''
+Backend Pool State and Selection Policies
+This basically defines the backend class that we can use to keep track of the state of each server and some other info on it
+Also used to implement the selection policies for picking which backend to give a new connection to
+'''
+
+import time
+
+class Backend:
+    '''
+    This will represent a single backend web sever in MiniNet
+    Will store the static network addressing info as well as live traffic and health counters
+    '''
+    def __init__(self, name: str, ip: str, mac: str, port: int):
+        self.name = name                        # hostname
+        self.ip = ip                            # IP address
+        self.mac = mac                          # MAC address
+        self.port = port                        # Port on s1
+        self.healthy = True                     # Is this backend healthy or not
+        self.active_connections = 0             # Current open connections to this backend
+        self.total_connections = 0              # Total connections to this backend since controller start
+        self.last_state_change = 0.0            # Timestamp of last state change (healthy/unhealthy)
+
+
+class ServerPool:
+    '''
+    Will manage the server pool and implement selection policies manually
+    '''
+    def __init__(self, backends: list[Backend], policy: str = "round_robin"):
+         # Dictionary for quick look ups, {str, Backend}, holds IP and Backend object for each backend
+        self.backends = {b.ip: b for b in backends}        
+
+        # We want a seperate list of backend IPs in the order they were added to the pool
+        # This is so we can implement Round Robin selection without having to sort the dictionary each time
+        self.order: list[str] = [b.ip for b in backends]
+
+        # Selection policy, default is round_robin but we will probably add more later
+        self.policy = policy
+
+        # Track the next slot in round robin selection, this is a simple integer index into the order list
+        self.rr_index = 0
+
+    def get_healthy_backends(self) -> list[Backend]:
+        '''
+        Returns a list of healthy backends in the pool
+        We call it with the orders list so we can maintain the order of backends (important for round robin)
+        '''
+        return [self.backends[ip] for ip in self.order if self.backends[ip].healthy]
+
+    def select_backend(self) -> Backend | None:
+        '''
+        Picks one healthy backend for a new TCP connection and increments its counters
+        Returns None if there is no healthy backend available
+        '''
+        healthy = self.get_healthy_backends()
+        if not healthy:
+            return None
+
+        # TODO: Implement more selection policies here, right now i just have round robin but we can add least connections or random etc
+        if self.policy != "round_robin":
+            raise NotImplementedError(f"Selection policy {self.policy} is not implemented yet")
+        else:
+            # Default to Round Robin Policy
+            # Round robin just cycles through the healthy backends in order and picks the next one for each new connection
+            chosen = healthy[self.rr_index % len(healthy)]
+            self.rr_index += 1
+
+        chosen.active_connections += 1
+        chosen.total_connections += 1
+        return chosen
+
+    def release_connection(self, backend_ip: str):
+        '''
+        Decrements the active connection counter for a backend when a connection is closed
+        '''
+        backend = self.backends.get(backend_ip)
+        if backend and backend.active_connections > 0:
+            backend.active_connections -= 1
+
+    def set_health(self, backend_ip: str, healthy: bool):
+        '''
+        Swaps the health state of a backend and updates the last_state_change timestamp
+        Only returns true if the health state actually changes, otherwise its false
+        '''
+        backend = self.backends.get(backend_ip)
+
+        # if backend dont exist or if its already at the state its trying to be set to
+        if not backend or backend.healthy == healthy:
+            return False
+
+        backend.healthy = healthy
+        backend.last_state_change = time.time()
+        return True
+
+    def get_by_port(self, port: int) -> Backend | None:
+        '''
+        Returns the backend object for a given port on s1
+        '''
+        for backend in self.backends.values():
+            if backend.port == port:
+                return backend
+        return None
+
+        
+

@@ -1,3 +1,8 @@
+'''
+Backend Web Service
+Just a Flask server inside each Mininet host that responds to health checks and returns its hostname for testing purposes
+'''
+
 import socket
 import sys
 from flask import Flask, jsonify

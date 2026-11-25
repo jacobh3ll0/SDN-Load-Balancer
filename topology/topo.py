@@ -1,4 +1,7 @@
 '''
+Mininet Topology for SDN Load Balancer
+This file basically builds the single switch with the backends and clients that get attached to it
+
 Launch Topology:        sudo .venv/bin/python topology/topo.py
 To Close:               exit
 '''
@@ -39,6 +42,8 @@ TOPOS = {"lb_topo": (lambda: LoadBalancerTopo())}
 
 def run():
     topo = LoadBalancerTopo()
+    # Raw OpenFlow 1.3 TCP socket to our external OS-Ken process only
+    # all backend selection, Proxy ARP, and flow-rule updates are implemented manually in controller/lb_app.py.
     net = Mininet(
         topo=topo,
         controller=lambda name: RemoteController(name, ip="127.0.0.1", port=6653),
