@@ -16,6 +16,9 @@ from os_ken.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, set_ev
 from os_ken.lib.packet import ether_types, ethernet, packet
 from os_ken.ofproto import ofproto_v1_3
 
+from health import HealthChecker
+from policies import Backend, ServerPool
+
 class SDNLoadBalancer(app_manager.OSKenApp):
     '''
     SDN Load Balancer Controller
@@ -27,6 +30,13 @@ class SDNLoadBalancer(app_manager.OSKenApp):
         super().__init__(*args, **kwargs)
         self.mac_to_port = {}  # {dpid: {mac: port}} for each switch
 
+        # Backends h1-h4, mininet autoSetMacs makes h<i> MAC 00:00:00:00:00:0<i> and the topology puts h<i> on port i
+        backends = [Backend(f"h{i}", f"10.0.0.{i}", f"00:00:00:00:00:0{i}", i) for i in range(1, 5)]
+        self.pool = ServerPool(backends, policy="round_robin")
+        self.health = HealthChecker(self.pool, self.logger, on_change=self.on_backend_change)
+
+        self.datapath = None  # Gets set when s1 connects, we need it to send the flow deletions from the health checker
+
     # Switch Connection Setup
     # This @ thing basically tells the controller to run this function when the switch connects
     @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
@@ -35,6 +45,7 @@ class SDNLoadBalancer(app_manager.OSKenApp):
         Runs once when s1 connects
         '''
         datapath = ev.msg.datapath              # Represents the s1 switch
+        self.datapath = datapath
         ofproto = datapath.ofproto              # OpenFlow protocol version
         parser = datapath.ofproto_parser        # OpenFlow message parser
 
@@ -45,6 +56,77 @@ class SDNLoadBalancer(app_manager.OSKenApp):
 
         self.install_rule(datapath, priority=0, match=catch_all_match, actions=send_to_controller)
         self.logger.info("*** Switch %s connected, catch-all rule installed", datapath.id)
+
+        # Start the health checks once the switch is up since the backends can only be reached through it
+        self.health.start()
+
+    @set_ev_cls(ofp_event.EventOFPPortStatus, MAIN_DISPATCHER)
+    def on_port_status(self, ev):
+        '''
+        s1 tells us when a port goes up or down, if a backend's link drops we pull it out of the pool right away
+        When it comes back up we dont just trust it, it has to pass the health checks first
+        '''
+        msg = ev.msg
+        ofproto = msg.datapath.ofproto
+        port_no = msg.desc.port_no
+        link_down = bool(msg.desc.state & ofproto.OFPPS_LINK_DOWN)
+
+        backend = self.pool.get_by_port(port_no)
+        if backend is None:
+            return
+
+        if link_down or msg.reason == ofproto.OFPPR_DELETE:
+            self.health.mark_down_now(backend.ip, f"port {port_no} link down")
+        else:
+            self.logger.info("*** Port %s (%s) link is up, waiting on health checks", port_no, backend.name)
+
+    # Error Recovery
+    def on_backend_change(self, backend, healthy):
+        '''
+        The health checker calls this whenever a backend flips between healthy and unhealthy
+        Down: clear the flows pointing at it and complain if the pool is empty
+        Up: nothing to install, select_backend picks it up again for new connections
+        '''
+        remaining = len(self.pool.get_healthy_backends())
+
+        if not healthy:
+            self.remove_backend_flows(backend)
+            if remaining == 0:
+                self.logger.error("*** POOL: no healthy backends left, new connections cannot be served")
+            else:
+                self.logger.info("*** POOL: %s removed, %d of %d backends still healthy", backend.name, remaining, len(self.pool.order))
+        else:
+            self.logger.info("*** POOL: %s rejoined, %d of %d backends healthy", backend.name, remaining, len(self.pool.order))
+
+    def remove_backend_flows(self, backend):
+        '''
+        Deletes every flow on s1 that sends traffic to or gets traffic from the backend's port
+        Without this a client that is already pinned to the dead backend keeps getting sent to it
+        Now their next packet misses the tables, goes to the controller and gets a new backend
+        '''
+        datapath = self.datapath
+        if datapath is None:
+            return
+        ofproto = datapath.ofproto
+        parser = datapath.ofproto_parser
+
+        # Flows that output to the backend port (forward direction)
+        # The match is empty so the out_port filter is what decides what gets deleted
+        # The priority 0 catch-all is safe because it outputs to the controller, not this port
+        to_backend = parser.OFPFlowMod(
+            datapath=datapath, command=ofproto.OFPFC_DELETE,
+            out_port=backend.port, out_group=ofproto.OFPG_ANY,
+            match=parser.OFPMatch())
+        datapath.send_msg(to_backend)
+
+        # Flows for traffic coming in from the backend port (reverse direction)
+        from_backend = parser.OFPFlowMod(
+            datapath=datapath, command=ofproto.OFPFC_DELETE,
+            out_port=ofproto.OFPP_ANY, out_group=ofproto.OFPG_ANY,
+            match=parser.OFPMatch(in_port=backend.port))
+        datapath.send_msg(from_backend)
+
+        self.logger.info("*** Cleared flows for %s on port %s", backend.name, backend.port)
 
     def install_rule(self, datapath, priority, match, actions, idle_timeout=0, notify_on_expire=False):
         '''
@@ -126,5 +208,3 @@ class SDNLoadBalancer(app_manager.OSKenApp):
             return  # Ignore background Link Layer Discovery frames
 
         self.learn_and_forward_l2(datapath, in_port, msg.data, eth)
-
-    

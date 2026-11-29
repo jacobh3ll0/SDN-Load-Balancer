@@ -35,6 +35,7 @@ class ServerPool:
         self.order: list[str] = [b.ip for b in backends]
 
         # Selection policy, default is round_robin but we will probably add more later
+        # Alex: added least_connections, we only need random now
         self.policy = policy
 
         # Track the next slot in round robin selection, this is a simple integer index into the order list
@@ -57,13 +58,20 @@ class ServerPool:
             return None
 
         # TODO: Implement more selection policies here, right now i just have round robin but we can add least connections or random etc
-        if self.policy != "round_robin":
-            raise NotImplementedError(f"Selection policy {self.policy} is not implemented yet")
-        else:
+        # Alex: did least connections, we only need random now
+        if self.policy == "round_robin":
             # Default to Round Robin Policy
             # Round robin just cycles through the healthy backends in order and picks the next one for each new connection
             chosen = healthy[self.rr_index % len(healthy)]
             self.rr_index += 1
+        elif self.policy == "least_connections":
+            # Least connections picks the healthy backend with the fewest open connections right now
+            # If theres a tie we go with whoever has served the fewest in total, otherwise short connections
+            # keep everyone at 0 active and it would always land on the first backend
+            # min() keeps the first match so a tie after that goes to whoever is first in the pool order
+            chosen = min(healthy, key=lambda b: (b.active_connections, b.total_connections))
+        else:
+            raise NotImplementedError(f"Selection policy {self.policy} is not implemented yet")
 
         chosen.active_connections += 1
         chosen.total_connections += 1
@@ -90,6 +98,11 @@ class ServerPool:
 
         backend.healthy = healthy
         backend.last_state_change = time.time()
+
+        # Anything that was open on a backend that just went down is dead, so reset the count
+        # If we dont, least connections would avoid it after it recovers because of the old number
+        if not healthy:
+            backend.active_connections = 0
         return True
 
     def get_by_port(self, port: int) -> Backend | None:
@@ -100,6 +113,3 @@ class ServerPool:
             if backend.port == port:
                 return backend
         return None
-
-        
-
