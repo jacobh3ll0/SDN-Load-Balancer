@@ -13,11 +13,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from os_ken.base import app_manager
 from os_ken.controller import ofp_event
 from os_ken.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, set_ev_cls
-from os_ken.lib.packet import ether_types, ethernet, packet
+from os_ken.lib.packet import arp, ether_types, ethernet, ipv4, packet, tcp
 from os_ken.ofproto import ofproto_v1_3
 
 from health import HealthChecker
 from policies import Backend, ServerPool
+
+VIP = "10.0.0.100"                  # Virtual IP that clients connect to
+VMAC = "00:00:00:00:01:00"          # Virtual MAC we answer ARP requests for the VIP with
+VIP_PORT = 80                       # Only TCP port 80 is load balanced
+LB_PRIORITY = 10                    # Above the L2 learning rules (5), below nothing else we install
+FLOW_IDLE_TIMEOUT = 10              # Seconds of silence before s1 removes a connection's rules
 
 class SDNLoadBalancer(app_manager.OSKenApp):
     '''
@@ -36,6 +42,10 @@ class SDNLoadBalancer(app_manager.OSKenApp):
         self.health = HealthChecker(self.pool, self.logger, on_change=self.on_backend_change)
 
         self.datapath = None  # Gets set when s1 connects, we need it to send the flow deletions from the health checker
+
+        # Which backend each open connection is pinned to, {(client ip, client tcp port): Backend}
+        # Used so a repeated SYN doesnt get counted twice, and so flow removals can free the right backend
+        self.connections = {}
 
     # Switch Connection Setup
     # This @ thing basically tells the controller to run this function when the switch connects
@@ -91,6 +101,8 @@ class SDNLoadBalancer(app_manager.OSKenApp):
 
         if not healthy:
             self.remove_backend_flows(backend)
+            # Forget the connections pinned to it, the pool already reset its active count
+            self.connections = {k: b for k, b in self.connections.items() if b is not backend}
             if remaining == 0:
                 self.logger.error("*** POOL: no healthy backends left, new connections cannot be served")
             else:
@@ -128,9 +140,10 @@ class SDNLoadBalancer(app_manager.OSKenApp):
 
         self.logger.info("*** Cleared flows for %s on port %s", backend.name, backend.port)
 
-    def install_rule(self, datapath, priority, match, actions, idle_timeout=0, notify_on_expire=False):
+    def install_rule(self, datapath, priority, match, actions, idle_timeout=0, notify_on_expire=False, cookie=0):
         '''
         Sends a OFPFlowMod message to write a new forwarding rule into s1
+        The cookie is just a tag we can read back later, the forward rules use it to store the backend port
         '''
 
         ofproto = datapath.ofproto
@@ -141,6 +154,7 @@ class SDNLoadBalancer(app_manager.OSKenApp):
 
         flow_mod = parser.OFPFlowMod(
             datapath=datapath,
+            cookie=cookie,
             priority=priority,
             match=match,
             instructions=instructions,
@@ -192,11 +206,117 @@ class SDNLoadBalancer(app_manager.OSKenApp):
 
         self.forward_packet(datapath, in_port, actions, packet_bytes)
 
+    # ARP Proxy
+    def reply_to_vip_arp(self, datapath, in_port, request):
+        '''
+        Nobody owns the VIP so we answer the ARP request ourselves with the virtual MAC
+        The reply is built by hand and sent back out the port the request came in on
+        '''
+        parser = datapath.ofproto_parser
+        ofproto = datapath.ofproto
+
+        reply = packet.Packet()
+        reply.add_protocol(ethernet.ethernet(
+            dst=request.src_mac, src=VMAC, ethertype=ether_types.ETH_TYPE_ARP))
+        reply.add_protocol(arp.arp(
+            opcode=arp.ARP_REPLY,
+            src_mac=VMAC, src_ip=VIP,
+            dst_mac=request.src_mac, dst_ip=request.src_ip))
+        reply.serialize()
+
+        # OFPP_IN_PORT means send it back out of whichever port in_port is
+        actions = [parser.OFPActionOutput(ofproto.OFPP_IN_PORT)]
+        self.forward_packet(datapath, in_port, actions, reply.data)
+        self.logger.info("*** ARP: told %s that %s is at %s", request.src_ip, VIP, VMAC)
+
+    # Load Balancing
+    def handle_vip_traffic(self, datapath, in_port, packet_bytes, pkt, eth, ip):
+        '''
+        Handles a packet from a client that is addressed to the VIP and has no rules on s1 yet
+        A new connection (a SYN) gets a backend from the pool and two rules, one for each direction
+        Anything else that isnt a SYN to port 80 is dropped
+        '''
+        ofproto = datapath.ofproto
+        parser = datapath.ofproto_parser
+
+        segment = pkt.get_protocol(tcp.tcp)
+        if segment is None or segment.dst_port != VIP_PORT:
+            self.logger.debug("*** LB: dropped non-TCP/80 packet from %s to the VIP", ip.src)
+            return
+
+        key = (ip.src, segment.src_port)
+        backend = self.connections.get(key)
+
+        if backend is None:
+            # Only a SYN can start a connection, a stray ACK or FIN with no rules is left to die
+            if not (segment.bits & tcp.TCP_SYN):
+                self.logger.debug("*** LB: dropped non-SYN packet from %s:%s with no rules", ip.src, segment.src_port)
+                return
+
+            backend = self.pool.select_backend()
+            if backend is None:
+                self.logger.error("*** LB: no healthy backends, dropped connection from %s:%s", ip.src, segment.src_port)
+                return
+            self.connections[key] = backend
+            self.logger.info("*** LB: %s:%s -> %s (%s, %d active)", ip.src, segment.src_port,
+                             backend.name, self.pool.policy, backend.active_connections)
+
+        # Forward rule: client -> VIP becomes client -> backend
+        # Matching the whole 5-tuple means every new connection is balanced on its own
+        forward_match = parser.OFPMatch(
+            in_port=in_port, eth_type=ether_types.ETH_TYPE_IP, ip_proto=6,
+            ipv4_src=ip.src, ipv4_dst=VIP, tcp_src=segment.src_port, tcp_dst=VIP_PORT)
+        forward_actions = [
+            parser.OFPActionSetField(eth_dst=backend.mac),
+            parser.OFPActionSetField(ipv4_dst=backend.ip),
+            parser.OFPActionOutput(backend.port)]
+        # The flow-removed flag is only on this rule so each connection is counted once when it expires
+        # The cookie holds the backend port so the removal handler knows which backend to free up
+        self.install_rule(datapath, LB_PRIORITY, forward_match, forward_actions,
+                          idle_timeout=FLOW_IDLE_TIMEOUT, notify_on_expire=True, cookie=backend.port)
+
+        # Reverse rule: backend -> client becomes VIP -> client so the client only ever sees the VIP
+        reverse_match = parser.OFPMatch(
+            in_port=backend.port, eth_type=ether_types.ETH_TYPE_IP, ip_proto=6,
+            ipv4_src=backend.ip, ipv4_dst=ip.src, tcp_src=VIP_PORT, tcp_dst=segment.src_port)
+        reverse_actions = [
+            parser.OFPActionSetField(eth_src=VMAC),
+            parser.OFPActionSetField(eth_dst=eth.src),
+            parser.OFPActionSetField(ipv4_src=VIP),
+            parser.OFPActionOutput(in_port)]
+        self.install_rule(datapath, LB_PRIORITY, reverse_match, reverse_actions,
+                          idle_timeout=FLOW_IDLE_TIMEOUT)
+
+        # The rules only catch the packets after this one, so send this packet on through the same actions
+        self.forward_packet(datapath, in_port, forward_actions, packet_bytes)
+
+    @set_ev_cls(ofp_event.EventOFPFlowRemoved, MAIN_DISPATCHER)
+    def on_flow_removed(self, ev):
+        '''
+        s1 tells us when a forward rule expires, that means the connection is over so the backend has one less
+        Removals caused by our own deletes (backend went down) are ignored, the pool already reset those counts
+        '''
+        msg = ev.msg
+        ofproto = msg.datapath.ofproto
+        if msg.reason not in (ofproto.OFPRR_IDLE_TIMEOUT, ofproto.OFPRR_HARD_TIMEOUT):
+            return
+        if msg.priority != LB_PRIORITY:
+            return
+
+        backend = self.pool.get_by_port(msg.cookie)
+        key = (msg.match["ipv4_src"], msg.match["tcp_src"])
+        if backend is not None and self.connections.get(key) is backend:
+            del self.connections[key]
+            self.pool.release_connection(backend.ip)
+            self.logger.info("*** LB: %s:%s closed on %s, %d active", key[0], key[1],
+                             backend.name, backend.active_connections)
+
     # Main Packet Dispatcher
     @set_ev_cls(ofp_event.EventOFPPacketIn, MAIN_DISPATCHER)
     def on_packet_received(self, ev):
         '''
         This is the point where s1 sends a packet without a matched backend to the controller so it can handle it
+        ARP for the VIP and TCP to the VIP are ours, everything else is normal L2 switching
         '''
         msg = ev.msg
         datapath = msg.datapath
@@ -206,5 +326,18 @@ class SDNLoadBalancer(app_manager.OSKenApp):
         eth = pkt.get_protocol(ethernet.ethernet)
         if eth.ethertype == ether_types.ETH_TYPE_LLDP:
             return  # Ignore background Link Layer Discovery frames
+
+        # Remember where every sender is, even the ones the load balancer handles
+        self.mac_to_port.setdefault(datapath.id, {})[eth.src] = in_port
+
+        arp_pkt = pkt.get_protocol(arp.arp)
+        if arp_pkt is not None and arp_pkt.opcode == arp.ARP_REQUEST and arp_pkt.dst_ip == VIP:
+            self.reply_to_vip_arp(datapath, in_port, arp_pkt)
+            return
+
+        ip = pkt.get_protocol(ipv4.ipv4)
+        if ip is not None and ip.dst == VIP:
+            self.handle_vip_traffic(datapath, in_port, msg.data, pkt, eth, ip)
+            return
 
         self.learn_and_forward_l2(datapath, in_port, msg.data, eth)
