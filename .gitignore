@@ -3,3 +3,6 @@ __pycache__/
 
 # Virtual environments
 .venv
+
+# MAC files
+.DS_Store
