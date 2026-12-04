@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SDN Load Balancer - Live View</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #171d25; --line: #263040; --text: #e6edf3; --muted: #8b9bb0;
+    --good: #3fb950; --bad: #f85149; --warn: #d29922;
+    --c1: #4c9aff; --c2: #f5a524; --c3: #2dd4bf; --c4: #b794f6;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 17px; margin: 0 12px 0 0; font-weight: 600; }
+  .pill { padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 12px; }
+  .pill b { color: var(--text); font-weight: 600; }
+  .pill.good { border-color: var(--good); } .pill.good b { color: var(--good); }
+  .pill.bad { border-color: var(--bad); } .pill.bad b { color: var(--bad); }
+  main { padding: 16px 20px 28px; max-width: 1280px; margin: 0 auto; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .tile, .panel, .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  .tile { padding: 12px 14px; }
+  .tile .label { color: var(--muted); font-size: 12px; }
+  .tile .value { font-size: 26px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card { padding: 12px 14px; border-top: 3px solid var(--accent); }
+  .card.down { opacity: 0.55; border-top-color: var(--bad); }
+  .card .top { display: flex; justify-content: space-between; align-items: center; }
+  .card .name { font-weight: 600; font-size: 16px; }
+  .card .ip { color: var(--muted); font-size: 12px; margin-left: 6px; }
+  .badge { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 700; letter-spacing: .04em; }
+  .badge.up { background: rgba(63,185,80,.15); color: var(--good); }
+  .badge.down { background: rgba(248,81,73,.15); color: var(--bad); }
+  .rps { font-size: 28px; font-weight: 600; margin: 8px 0 0; font-variant-numeric: tabular-nums; }
+  .rps small { font-size: 12px; color: var(--muted); font-weight: 400; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 8px; }
+  .stats div { font-size: 11px; color: var(--muted); }
+  .stats b { display: block; font-size: 14px; color: var(--text); font-variant-numeric: tabular-nums; }
+  svg.spark { width: 100%; height: 44px; display: block; margin-top: 8px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px; }
+  @media (max-width: 820px) { .row { grid-template-columns: 1fr; } }
+  .panel { padding: 12px 14px; }
+  .panel h2 { font-size: 13px; margin: 0 0 10px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+  .bar { display: flex; height: 22px; border-radius: 4px; overflow: hidden; background: var(--line); }
+  .bar span { display: block; height: 100%; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 10px; font-size: 12px; color: var(--muted); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; padding: 0 0 6px; }
+  td { padding: 5px 0; border-top: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+  .feed { max-height: 330px; overflow-y: auto; font-size: 12.5px; }
+  .feed div { display: grid; grid-template-columns: 62px 74px 1fr; gap: 8px; padding: 3px 0; border-top: 1px solid var(--line); }
+  .feed .t { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .k-down, .k-rejected { color: var(--bad); } .k-up, .k-ok { color: var(--good); } .k-limited { color: var(--warn); }
+  .k-assigned, .k-info { color: var(--muted); }
+  .empty { color: var(--muted); padding: 20px 0; text-align: center; }
+  #banner { display: none; background: rgba(248,81,73,.12); border: 1px solid var(--bad); color: var(--bad);
+            padding: 10px 14px; border-radius: 8px; margin-bottom: 16px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>SDN Load Balancer</h1>
+  <span class="pill" id="p-ctrl">controller <b>...</b></span>
+  <span class="pill" id="p-policy">policy <b>...</b></span>
+  <span class="pill" id="p-rate">rate limit <b>...</b></span>
+  <span class="pill" id="p-updated">updated <b>...</b></span>
+</header>
+<main>
+  <div id="banner"></div>
+  <section class="tiles">
+    <div class="tile"><div class="label">Healthy backends</div><div class="value" id="t-healthy">-</div></div>
+    <div class="tile"><div class="label">Requests per second</div><div class="value" id="t-rps">-</div></div>
+    <div class="tile"><div class="label">Requests served</div><div class="value" id="t-served">-</div></div>
+    <div class="tile"><div class="label">Connections rejected</div><div class="value" id="t-rejected">-</div></div>
+  </section>
+  <section class="cards" id="cards"></section>
+  <section class="row">
+    <div class="panel">
+      <h2>Share of requests</h2>
+      <div class="bar" id="share"></div>
+      <div class="legend" id="legend"></div>
+      <h2 style="margin-top:18px">Clients</h2>
+      <table><thead><tr><th>Client</th><th>Requests</th><th>Status</th></tr></thead><tbody id="clients"></tbody></table>
+    </div>
+    <div class="panel">
+      <h2>Events</h2>
+      <div class="feed" id="feed"></div>
+    </div>
+  </section>
+</main>
+<script>
+const COLORS = ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)"];
+const $ = id => document.getElementById(id);
+// Everything that comes from the logs goes through esc() before it is put in the page
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const fmt = n => Number(n).toLocaleString();
+const clock = t => new Date(t * 1000).toTimeString().slice(0, 8);
+
+function setPill(id, label, value, cls) {
+  const el = $(id);
+  el.className = "pill" + (cls ? " " + cls : "");
+  el.innerHTML = esc(label) + " <b>" + esc(value) + "</b>";
+}
+
+function spark(series, color, max) {
+  const w = 120, h = 40, n = series.length;
+  const pts = series.map((v, i) => [i * w / (n - 1), h - 2 - (v / max) * (h - 6)]);
+  const line = pts.map(p => p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+  return '<svg class="spark" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none">' +
+    '<polygon points="0,' + h + " " + line + " " + w + ',' + h + '" fill="' + color + '" opacity="0.18"/>' +
+    '<polyline points="' + line + '" fill="none" stroke="' + color + '" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>';
+}
+
+function render(s) {
+  const online = s.controller_online;
+  setPill("p-ctrl", "controller", online ? "online" : "offline", online ? "good" : "bad");
+  setPill("p-policy", "policy", s.policy || "-");
+  setPill("p-rate", "rate limit", s.rate_kbps ? s.rate_kbps + " kbit/s per client" : "off");
+  setPill("p-updated", "updated", clock(s.now));
+
+  const banner = $("banner");
+  if (!online) {
+    banner.style.display = "block";
+    banner.textContent = s.backends.length
+      ? "The controller has stopped writing state, the numbers below are the last ones seen."
+      : "Waiting for the controller. Start it with: osken-manager controller/lb_app.py";
+  } else banner.style.display = "none";
+
+  const total = s.backends.reduce((a, b) => a + b.rps, 0);
+  $("t-healthy").textContent = s.backends.length ? s.healthy + " / " + s.backends.length : "-";
+  $("t-rps").textContent = total.toFixed(1);
+  $("t-served").textContent = fmt(s.total_served);
+  $("t-rejected").textContent = fmt(s.rejected);
+
+  const max = Math.max(1, ...s.backends.flatMap(b => b.series));
+  $("cards").innerHTML = s.backends.map((b, i) =>
+    '<div class="card ' + (b.healthy ? "" : "down") + '" style="--accent:' + COLORS[i % 4] + '">' +
+      '<div class="top"><div><span class="name">' + esc(b.name) + '</span><span class="ip">' + esc(b.ip) + '</span></div>' +
+      '<span class="badge ' + (b.healthy ? "up" : "down") + '">' + (b.healthy ? "UP" : "DOWN") + '</span></div>' +
+      '<div class="rps">' + b.rps.toFixed(1) + ' <small>requests / s</small></div>' +
+      spark(b.series, COLORS[i % 4], max) +
+      '<div class="stats"><div>Active<b>' + fmt(b.active) + '</b></div><div>Assigned<b>' + fmt(b.total) + '</b></div>' +
+      '<div>Weight<b>' + b.weight + '</b></div></div></div>'
+  ).join("") || '<div class="empty">No backends reported yet.</div>';
+
+  const served = s.backends.reduce((a, b) => a + b.served, 0);
+  $("share").innerHTML = s.backends.map((b, i) =>
+    '<span style="width:' + (served ? 100 * b.served / served : 0) + '%;background:' + COLORS[i % 4] + '"></span>').join("");
+  $("legend").innerHTML = s.backends.map((b, i) =>
+    '<span><i style="background:' + COLORS[i % 4] + '"></i>' + esc(b.name) + " " +
+    (served ? (100 * b.served / served).toFixed(1) : "0.0") + "%</span>").join("");
+
+  $("clients").innerHTML = s.clients.map(c =>
+    "<tr><td>" + esc(c.ip) + "</td><td>" + fmt(c.requests) + "</td><td class='" + (c.limited ? "k-limited" : "k-ok") + "'>" +
+    (c.limited ? "LIMITED (" + fmt(c.dropped) + " dropped)" : "normal") + "</td></tr>").join("")
+    || '<tr><td colspan="3" class="empty">No clients yet.</td></tr>';
+
+  $("feed").innerHTML = s.feed.map(f =>
+    '<div><span class="t">' + clock(f.time) + '</span><span class="k-' + esc(f.kind) + '">' + esc(f.kind.toUpperCase()) +
+    '</span><span>' + esc(f.text) + '</span></div>').join("") || '<div class="empty">No events yet.</div>';
+}
+
+async function tick() {
+  try {
+    const res = await fetch("/api/state", {cache: "no-store"});
+    render(await res.json());
+  } catch (err) {
+    setPill("p-ctrl", "monitor", "unreachable", "bad");
+  }
+}
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

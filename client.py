@@ -8,7 +8,8 @@ connection for the load balancer to assign.
     python3 client.py                         # 1 request, print who served it
     python3 client.py --duration 30 -c 10     # 10 parallel workers for 30 s
     python3 client.py --requests 200 -c 4     # 200 requests total
-    python3 client.py --path "/blob?kb=512" -c 20 --duration 30   # heavy
+    python3 client.py --path "/blob?kb=512" -c 20 --duration 30   # heavy, uses real bandwidth
+    python3 client.py --method POST --path /work -c 20 --duration 30   # slow, each request holds a backend for 2 s
 
 Prints one line per second (requests, errors, which backends answered) and
 a summary at the end.
@@ -25,6 +26,10 @@ p = argparse.ArgumentParser()
 p.add_argument('--vip', default='10.0.0.100')
 p.add_argument('--port', type=int, default=80)
 p.add_argument('--path', default='/')
+p.add_argument('--method', default='GET', choices=['GET', 'POST'],
+               help='POST is needed for /work')
+p.add_argument('--data', default='{}',
+               help='JSON body sent with POST requests')
 p.add_argument('--duration', type=float, default=0,
                help='seconds to run (0 = use --requests)')
 p.add_argument('--requests', type=int, default=1,
@@ -49,7 +54,12 @@ def one_request():
     conn = http.client.HTTPConnection(args.vip, args.port,
                                       timeout=args.timeout)
     try:
-        conn.request('GET', args.path, headers={'Connection': 'close'})
+        headers = {'Connection': 'close'}
+        body = None
+        if args.method == 'POST':
+            headers['Content-Type'] = 'application/json'
+            body = args.data
+        conn.request(args.method, args.path, body=body, headers=headers)
         resp = conn.getresponse()
         body = resp.read()
         backend = resp.getheader('X-Backend')

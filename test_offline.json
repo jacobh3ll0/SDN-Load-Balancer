@@ -1,1 +1,0 @@
-{"liveview_port": 8090, "log_file": "", "log_connections": false, "rate_limit": {"enabled": true, "kbps": 1000, "burst_kb": 100}, "backends": []}

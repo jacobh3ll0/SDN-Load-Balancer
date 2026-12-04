@@ -6,14 +6,16 @@ Launch Topology:        sudo .venv/bin/python topology/topo.py
 To Close:               exit
 '''
 
+import glob
 import os
 import sys
 import time
+from functools import partial
 from mininet.cli import CLI
 from mininet.link import TCLink
 from mininet.log import info, setLogLevel
 from mininet.net import Mininet
-from mininet.node import OVSKernelSwitch, RemoteController
+from mininet.node import OVSKernelSwitch, OVSSwitch, RemoteController
 from mininet.topo import Topo
 
 # Need to set up the project root so our paths work no matter where we launch the script from
@@ -42,17 +44,34 @@ TOPOS = {"lb_topo": (lambda: LoadBalancerTopo())}
 
 def run():
     topo = LoadBalancerTopo()
+
+    # WSL2 has no Open vSwitch kernel module, so the normal kernel switch hangs there
+    # Start with LB_USERSPACE=1 to use the userspace datapath instead (also needs ovs-vswitchd running)
+    userspace = os.environ.get("LB_USERSPACE") == "1"
+    switch_class = partial(OVSSwitch, datapath="user") if userspace else OVSKernelSwitch
+
+    # Throw away the logs from the last run so the live view only shows this one
+    for old in glob.glob("/tmp/h*-events.jsonl") + glob.glob("/tmp/h*-requests.log"):
+        os.remove(old)
+
     # Raw OpenFlow 1.3 TCP socket to our external OS-Ken process only
     # all backend selection, Proxy ARP, and flow-rule updates are implemented manually in controller/lb_app.py.
     net = Mininet(
         topo=topo,
         controller=lambda name: RemoteController(name, ip="127.0.0.1", port=6653),
-        switch=OVSKernelSwitch,
+        switch=switch_class,
         link=TCLink,
         autoSetMacs=True,
     )
 
     net.start()
+
+    if userspace:
+        # The userspace switch drops TCP from interfaces that have checksum offload on, so turn it off everywhere
+        for node in list(net.hosts) + list(net.switches):
+            for intf in node.intfNames():
+                if intf != "lo":
+                    node.cmd(f"ethtool -K {intf} tx off rx off sg off tso off gso off gro off")
 
     # Expose s1 local interface in 10.0.0.0/24 so we can do the health checks
     s1 = net.get("s1")

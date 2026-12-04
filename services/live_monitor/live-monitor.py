@@ -1,23 +1,173 @@
 '''
 Live view monitoring service
-A flask based service that will read the logs written by all components on
-mininet
+A flask based service that reads the logs written by all components on mininet
+and shows the load balancer as it works in a browser
+
+Run it outside of mininet (a normal terminal, same venv as the controller):
+    python services/live_monitor/live-monitor.py
+Then open http://localhost:8000
+
+It reads /tmp/log.jsonl (written by the controller) and /tmp/h*-events.jsonl (written by each backend)
+It never writes to them, so it can be started or restarted at any time
 '''
 
-from flask import Flask, jsonify, request, g
+import glob
+import os
+import threading
+import time
+from collections import Counter, deque
+
+from flask import Flask, jsonify, send_from_directory
+
 import logging_helpers
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONTROLLER_LOG = "/tmp/log.jsonl"
+BACKEND_LOGS = "/tmp/h*-events.jsonl"
+
+HISTORY_SECONDS = 60        # How much of the per second graph we keep
+RATE_WINDOW = 5             # Requests per second is averaged over this many seconds
+FEED_SIZE = 40              # Events shown in the feed
+POLL_INTERVAL = 0.5         # How often the log files are checked for new lines
+STALE_AFTER = 3.5           # Controller counts as offline if its last pool snapshot is older than this (seconds)
 
 app = Flask(__name__)
 
 
+class Monitor:
+    '''
+    Keeps everything the page needs in memory and updates it from new log lines
+    All access goes through the lock because the reader thread and the web requests run at the same time
+    '''
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.offsets = {}                   # {log file path: how far we have read}
+        self.pool = None                    # The newest pool_state event from the controller
+        self.served = Counter()             # {backend name: requests it answered}
+        self.per_second = {}                # {backend name: Counter({second: requests})} for the graph
+        self.clients = {}                   # {client ip: {"requests": n, "limited": bool, "dropped": n}}
+        self.rejected = 0                   # Connections dropped because no backend was healthy
+        self.feed = deque(maxlen=FEED_SIZE)
+
+    def client(self, ip):
+        return self.clients.setdefault(ip, {"requests": 0, "limited": False, "dropped": 0})
+
+    def poll_once(self):
+        '''
+        Reads whatever was added to the log files since the last call
+        '''
+        for path in [CONTROLLER_LOG] + sorted(glob.glob(BACKEND_LOGS)):
+            events, self.offsets[path] = logging_helpers.read_log(path, self.offsets.get(path, 0))
+            with self.lock:
+                for event in events:
+                    self.handle(event)
+
+    def handle(self, e):
+        '''
+        Updates the state for one event, the feed only gets the ones that mean something to a person
+        (a request event happens hundreds of times a second during a flood so those are only counted)
+        '''
+        name = e.get("event_name")
+        when = e.get("time", time.time())
+
+        if name == "pool_state":
+            self.pool = e
+        elif name == "request":
+            backend = e.get("backend")
+            self.served[backend] += 1
+            self.per_second.setdefault(backend, Counter())[int(when)] += 1
+            self.client(e.get("client", "?:?").rsplit(":", 1)[0])["requests"] += 1
+        elif name == "conn_assigned":
+            self.add_feed(when, "assigned", f"{e['client']}  ->  {e['backend']}  ({e['policy']}, {e['active']} active)")
+        elif name == "conn_rejected":
+            self.rejected += 1
+            self.add_feed(when, "rejected", f"{e['client']} dropped, no healthy backend")
+        elif name == "backend_down":
+            self.add_feed(when, "down", f"{e['backend']} is DOWN ({e['healthy_count']} of {e['pool_size']} healthy)")
+        elif name == "backend_up":
+            self.add_feed(when, "up", f"{e['backend']} is UP ({e['healthy_count']} of {e['pool_size']} healthy)")
+        elif name == "client_limited":
+            client = self.client(e["client"])
+            client["limited"], client["dropped"] = True, e.get("dropped_packets", 0)
+            self.add_feed(when, "limited", f"{e['client']} is over {e.get('kbps')} kbit/s, excess dropped")
+        elif name == "client_ok":
+            self.client(e["client"])["limited"] = False
+            self.add_feed(when, "ok", f"{e['client']} is back under the limit")
+        elif name == "meter_created":
+            self.add_feed(when, "info", f"rate limit meter {e['meter']} created for {e['client']} ({e['kbps']} kbit/s)")
+        elif name == "switch_connected":
+            # A new run starts here (the controller clears its log on start), so forget the counts from the last one
+            self.served.clear()
+            self.per_second.clear()
+            self.clients.clear()
+            self.rejected = 0
+            self.feed.clear()
+            self.add_feed(when, "info", f"switch s1 connected (dpid {e['dpid']})")
+
+    def add_feed(self, when, kind, text):
+        self.feed.appendleft({"time": when, "kind": kind, "text": text})
+
+    def snapshot(self):
+        '''
+        Builds the JSON the page shows, called once a second per open page
+        '''
+        now = time.time()
+        with self.lock:
+            pool = self.pool or {}
+            online = bool(pool) and now - pool.get("time", 0) < STALE_AFTER
+
+            backends = []
+            for b in pool.get("backends", []):
+                counts = self.per_second.get(b["name"], Counter())
+                series = [counts.get(int(now) - age, 0) for age in range(HISTORY_SECONDS - 1, -1, -1)]
+                # The newest second is still filling up, so the rate skips it
+                recent = series[-RATE_WINDOW - 1:-1]
+                backends.append({**b, "served": self.served[b["name"]], "series": series,
+                                 "rps": round(sum(recent) / max(len(recent), 1), 1)})
+
+            # Prune the per second counters so they dont grow forever
+            for counts in self.per_second.values():
+                for second in [s for s in counts if s < int(now) - HISTORY_SECONDS - 5]:
+                    del counts[second]
+
+            return {
+                "now": now,
+                "controller_online": online,
+                "policy": pool.get("policy"),
+                "rate_kbps": pool.get("rate_kbps", 0),
+                "limited": pool.get("limited", []),
+                "backends": backends,
+                "healthy": sum(1 for b in backends if b["healthy"]),
+                "total_served": sum(self.served.values()),
+                "rejected": self.rejected,
+                "clients": [{"ip": ip, **c} for ip, c in sorted(self.clients.items())],
+                "feed": list(self.feed),
+            }
+
+
+monitor = Monitor()
+
+
+def read_logs_forever():
+    while True:
+        try:
+            monitor.poll_once()
+        except Exception as error:      # Never let a bad log line stop the monitor
+            print("monitor read error:", error)
+        time.sleep(POLL_INTERVAL)
+
+
 @app.route("/")
 def index():
-    return "test"
+    return send_from_directory(HERE, "index.html")
+
+
+@app.route("/api/state")
+def state():
+    return jsonify(monitor.snapshot())
 
 
 if __name__ == "__main__":
-    # threaded=True lets each backend handle concurrent requests during flood tests
-    logging_helpers.clear_file()
-    print("LOG FILE CLEARED")
-    app.run(host="0.0.0.0", port=8000, threaded=True, use_reloader=True)
-    # app.run(host="0.0.0.0", port=80, threaded=True) # remove use_reloader for demo
+    threading.Thread(target=read_logs_forever, daemon=True).start()
+    # threaded=True so several browsers can watch at once, no reloader because it would run the reader twice
+    app.run(host="0.0.0.0", port=8000, threaded=True)

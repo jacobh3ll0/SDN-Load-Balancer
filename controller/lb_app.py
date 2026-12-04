@@ -15,10 +15,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from os_ken.base import app_manager
 from os_ken.controller import ofp_event
 from os_ken.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, set_ev_cls
+from os_ken.lib import hub
 from os_ken.lib.packet import arp, ether_types, ethernet, ipv4, packet, tcp
 from os_ken.ofproto import ofproto_v1_3
-from services.live_monitor.logging_helpers import generate_log
+from services.live_monitor.logging_helpers import clear_file, generate_log
 
+import lb_config
 from health import HealthChecker
 from policies import Backend, ServerPool
 
@@ -27,6 +29,8 @@ VMAC = "00:00:00:00:01:00"          # Virtual MAC we answer ARP requests for the
 VIP_PORT = 80                       # Only TCP port 80 is load balanced
 LB_PRIORITY = 10                    # Above the L2 learning rules (5), below nothing else we install
 FLOW_IDLE_TIMEOUT = 10              # Seconds of silence before s1 removes a connection's rules
+STATE_INTERVAL = 1                  # Seconds between pool snapshots written for the live view
+METER_POLL_EVERY = 2                # Every this many snapshots we also ask s1 for the meter drop counters
 
 class SDNLoadBalancer(app_manager.OSKenApp):
     '''
@@ -40,15 +44,31 @@ class SDNLoadBalancer(app_manager.OSKenApp):
         self.mac_to_port = {}  # {dpid: {mac: port}} for each switch
 
         # Backends h1-h4, mininet autoSetMacs makes h<i> MAC 00:00:00:00:00:0<i> and the topology puts h<i> on port i
-        backends = [Backend(f"h{i}", f"10.0.0.{i}", f"00:00:00:00:00:0{i}", i) for i in range(1, 5)]
-        self.pool = ServerPool(backends, policy="round_robin")
+        # Weights only matter for the weighted_round_robin policy, anything not listed in LB_WEIGHTS gets 1
+        weights = lb_config.read_weights()
+        backends = [Backend(f"h{i}", f"10.0.0.{i}", f"00:00:00:00:00:0{i}", i, weights.get(f"h{i}", 1)) for i in range(1, 5)]
+        self.pool = ServerPool(backends, policy=lb_config.read_policy())
         self.health = HealthChecker(self.pool, self.logger, on_change=self.on_backend_change)
+        self.logger.info("*** Policy: %s, weights: %s", self.pool.policy, {b.name: b.weight for b in backends})
 
         self.datapath = None  # Gets set when s1 connects, we need it to send the flow deletions from the health checker
 
         # Which backend each open connection is pinned to, {(client ip, client tcp port): Backend}
         # Used so a repeated SYN doesnt get counted twice, and so flow removals can free the right backend
         self.connections = {}
+
+        # Rate limiting, every client gets its own meter on s1 so one flooding client cant use up everyone elses share
+        # 0 kbps means rate limiting is off
+        self.rate_kbps = lb_config.RATE_LIMIT_KBPS
+        self.client_meters = {}         # {client ip: meter id on s1}
+        self.meter_dropped = {}         # {client ip: packets the meter has dropped so far}, so we can see when it grows
+        self.limited_clients = set()    # Clients that were being dropped at the last meter check
+        self.state_thread = None        # Green thread that writes the pool snapshots, started when s1 connects
+
+        # Start the live view log fresh for this run, the old events belong to the last run
+        clear_file()
+        if self.rate_kbps > 0:
+            self.logger.info("*** Rate limit: %d kbit/s per client (burst %d kbit)", self.rate_kbps, lb_config.RATE_BURST_KB)
 
     # Switch Connection Setup
     # This @ thing basically tells the controller to run this function when the switch connects
@@ -71,8 +91,17 @@ class SDNLoadBalancer(app_manager.OSKenApp):
         self.logger.info("*** Switch %s connected, catch-all rule installed", datapath.id)
         generate_log("switch_connected", dpid=datapath.id) # live-monitor
 
+        # A switch that just (re)connected has no meters or old connections, so forget what we thought was installed
+        self.client_meters.clear()
+        self.meter_dropped.clear()
+        self.limited_clients.clear()
+
         # Start the health checks once the switch is up since the backends can only be reached through it
         self.health.start()
+
+        # Start writing the pool snapshots the live view reads, only once even if the switch reconnects
+        if self.state_thread is None:
+            self.state_thread = hub.spawn(self.publish_state_loop)
 
     @set_ev_cls(ofp_event.EventOFPPortStatus, MAIN_DISPATCHER)
     def on_port_status(self, ev):
@@ -146,16 +175,20 @@ class SDNLoadBalancer(app_manager.OSKenApp):
 
         self.logger.info("*** Cleared flows for %s on port %s", backend.name, backend.port)
 
-    def install_rule(self, datapath, priority, match, actions, idle_timeout=0, notify_on_expire=False, cookie=0):
+    def install_rule(self, datapath, priority, match, actions, idle_timeout=0, notify_on_expire=False, cookie=0, meter_id=None):
         '''
         Sends a OFPFlowMod message to write a new forwarding rule into s1
         The cookie is just a tag we can read back later, the forward rules use it to store the backend port
+        If a meter_id is given the packets go through that meter first and the ones over the limit are dropped
         '''
 
         ofproto = datapath.ofproto
         parser = datapath.ofproto_parser
 
         instructions = [parser.OFPInstructionActions(ofproto.OFPIT_APPLY_ACTIONS, actions)]
+        if meter_id is not None:
+            # The meter instruction has to come before the actions so the drop happens before the packet is sent on
+            instructions.insert(0, parser.OFPInstructionMeter(meter_id))
         flags = ofproto.OFPFF_SEND_FLOW_REM if notify_on_expire else 0
 
         flow_mod = parser.OFPFlowMod(
@@ -235,6 +268,94 @@ class SDNLoadBalancer(app_manager.OSKenApp):
         self.forward_packet(datapath, in_port, actions, reply.data)
         self.logger.info("*** ARP: told %s that %s is at %s", request.src_ip, VIP, VMAC)
 
+    # Rate Limiting
+    def get_client_meter(self, datapath, client_ip):
+        '''
+        Returns the meter id for this client, making the meter on s1 the first time we see the client
+        Returns None when rate limiting is off
+        A meter is a counter on the switch that drops packets once the traffic goes over the rate
+        Both of a client's rules (to the backend and back) share the same meter so it limits the whole conversation
+        '''
+        if self.rate_kbps <= 0:
+            return None
+        if client_ip in self.client_meters:
+            return self.client_meters[client_ip]
+
+        ofproto = datapath.ofproto
+        parser = datapath.ofproto_parser
+
+        meter_id = len(self.client_meters) + 1
+        # KBPS means the rate is in kbit/s, BURST means burst_size is how many kbit can go through above the rate, STATS keeps drop counters
+        band = parser.OFPMeterBandDrop(rate=self.rate_kbps, burst_size=lb_config.RATE_BURST_KB)
+        datapath.send_msg(parser.OFPMeterMod(
+            datapath=datapath, command=ofproto.OFPMC_ADD,
+            flags=ofproto.OFPMF_KBPS | ofproto.OFPMF_BURST | ofproto.OFPMF_STATS,
+            meter_id=meter_id, bands=[band]))
+
+        self.client_meters[client_ip] = meter_id
+        self.meter_dropped[client_ip] = 0
+        self.logger.info("*** RATE: meter %d created for %s (%d kbit/s)", meter_id, client_ip, self.rate_kbps)
+        generate_log("meter_created", client=client_ip, meter=meter_id, kbps=self.rate_kbps) # live-monitor
+        return meter_id
+
+    def request_meter_stats(self):
+        '''
+        Asks s1 for the counters of every meter, the answer comes back in on_meter_stats
+        '''
+        datapath = self.datapath
+        if datapath is None or not self.client_meters:
+            return
+        parser = datapath.ofproto_parser
+        datapath.send_msg(parser.OFPMeterStatsRequest(datapath, 0, datapath.ofproto.OFPM_ALL))
+
+    @set_ev_cls(ofp_event.EventOFPMeterStatsReply, MAIN_DISPATCHER)
+    def on_meter_stats(self, ev):
+        '''
+        Compares each meter's dropped packet count with the last time we asked
+        If it grew the client is being limited right now, if it stopped growing the client is back under the limit
+        We only log when that changes so a long flood is not one log line per check
+        '''
+        meter_to_client = {meter: client for client, meter in self.client_meters.items()}
+
+        for stat in ev.msg.body:
+            client = meter_to_client.get(stat.meter_id)
+            if client is None or not stat.band_stats:
+                continue
+
+            dropped = stat.band_stats[0].packet_band_count
+            grew_by = dropped - self.meter_dropped.get(client, 0)
+            self.meter_dropped[client] = dropped
+
+            if grew_by > 0 and client not in self.limited_clients:
+                self.limited_clients.add(client)
+                self.logger.warning("*** RATE: %s is over %d kbit/s, dropping its excess traffic (%d packets so far)",
+                                    client, self.rate_kbps, dropped)
+                generate_log("client_limited", client=client, dropped_packets=dropped,
+                             dropped_bytes=stat.band_stats[0].byte_band_count, kbps=self.rate_kbps) # live-monitor
+            elif grew_by == 0 and client in self.limited_clients:
+                self.limited_clients.discard(client)
+                self.logger.info("*** RATE: %s is back under the limit", client)
+                generate_log("client_ok", client=client, dropped_packets=dropped) # live-monitor
+
+    # Live View
+    def publish_state_loop(self):
+        '''
+        Runs forever in a green thread, once a second it writes the whole state of the pool to the log
+        The live view reads this so it always knows the real health, counts and weights even if it
+        started after the controller, and doesnt have to work them out from individual events
+        '''
+        tick = 0
+        while True:
+            generate_log("pool_state", policy=self.pool.policy, rate_kbps=self.rate_kbps,
+                         limited=sorted(self.limited_clients),
+                         backends=[{"name": b.name, "ip": b.ip, "healthy": b.healthy, "weight": b.weight,
+                                    "active": b.active_connections, "total": b.total_connections}
+                                   for b in (self.pool.backends[ip] for ip in self.pool.order)])
+            tick += 1
+            if tick % METER_POLL_EVERY == 0:
+                self.request_meter_stats()
+            hub.sleep(STATE_INTERVAL)
+
     # Load Balancing
     def handle_vip_traffic(self, datapath, in_port, packet_bytes, pkt, eth, ip):
         '''
@@ -270,6 +391,9 @@ class SDNLoadBalancer(app_manager.OSKenApp):
             generate_log("conn_assigned", client=f"{ip.src}:{segment.src_port}", backend=backend.name,
                          policy=self.pool.policy, active=backend.active_connections)
 
+        # Each client has its own meter (or None if rate limiting is off), the meter has to exist before a rule points at it
+        meter_id = self.get_client_meter(datapath, ip.src)
+
         # Forward rule: client -> VIP becomes client -> backend
         # Matching the whole 5-tuple means every new connection is balanced on its own
         forward_match = parser.OFPMatch(
@@ -282,7 +406,7 @@ class SDNLoadBalancer(app_manager.OSKenApp):
         # The flow-removed flag is only on this rule so each connection is counted once when it expires
         # The cookie holds the backend port so the removal handler knows which backend to free up
         self.install_rule(datapath, LB_PRIORITY, forward_match, forward_actions,
-                          idle_timeout=FLOW_IDLE_TIMEOUT, notify_on_expire=True, cookie=backend.port)
+                          idle_timeout=FLOW_IDLE_TIMEOUT, notify_on_expire=True, cookie=backend.port, meter_id=meter_id)
 
         # Reverse rule: backend -> client becomes VIP -> client so the client only ever sees the VIP
         reverse_match = parser.OFPMatch(
@@ -294,7 +418,7 @@ class SDNLoadBalancer(app_manager.OSKenApp):
             parser.OFPActionSetField(ipv4_src=VIP),
             parser.OFPActionOutput(in_port)]
         self.install_rule(datapath, LB_PRIORITY, reverse_match, reverse_actions,
-                          idle_timeout=FLOW_IDLE_TIMEOUT)
+                          idle_timeout=FLOW_IDLE_TIMEOUT, meter_id=meter_id)
 
         # The rules only catch the packets after this one, so send this packet on through the same actions
         self.forward_packet(datapath, in_port, forward_actions, packet_bytes)

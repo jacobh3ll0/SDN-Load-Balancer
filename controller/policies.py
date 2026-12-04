@@ -11,11 +11,13 @@ class Backend:
     This will represent a single backend web sever in MiniNet
     Will store the static network addressing info as well as live traffic and health counters
     '''
-    def __init__(self, name: str, ip: str, mac: str, port: int):
+    def __init__(self, name: str, ip: str, mac: str, port: int, weight: int = 1):
         self.name = name                        # hostname
         self.ip = ip                            # IP address
         self.mac = mac                          # MAC address
         self.port = port                        # Port on s1
+        self.weight = weight                    # Share of new connections for weighted round robin
+        self.current_weight = 0                 # Running score used by weighted round robin, see select_backend
         self.healthy = True                     # Is this backend healthy or not
         self.active_connections = 0             # Current open connections to this backend
         self.total_connections = 0              # Total connections to this backend since controller start
@@ -70,6 +72,16 @@ class ServerPool:
             # keep everyone at 0 active and it would always land on the first backend
             # min() keeps the first match so a tie after that goes to whoever is first in the pool order
             chosen = min(healthy, key=lambda b: (b.active_connections, b.total_connections))
+        elif self.policy == "weighted_round_robin":
+            # Smooth weighted round robin: every pick, each healthy backend adds its weight to its score,
+            # the highest score wins and then pays back the total weight of the healthy backends
+            # Over one full cycle each backend is picked exactly weight times, and the picks are spread out
+            # (3,1,1,1 gives h1 h1 h2 h1 h3 h4 instead of h1 h1 h1 h2 h3 h4)
+            total = sum(b.weight for b in healthy)
+            for b in healthy:
+                b.current_weight += b.weight
+            chosen = max(healthy, key=lambda b: b.current_weight)
+            chosen.current_weight -= total
         else:
             raise NotImplementedError(f"Selection policy {self.policy} is not implemented yet")
 
@@ -98,6 +110,9 @@ class ServerPool:
 
         backend.healthy = healthy
         backend.last_state_change = time.time()
+
+        # The weighted round robin score only makes sense while the backend is in the rotation, start fresh either way
+        backend.current_weight = 0
 
         # Anything that was open on a backend that just went down is dead, so reset the count
         # If we dont, least connections would avoid it after it recovers because of the old number
