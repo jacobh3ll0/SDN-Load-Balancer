@@ -85,6 +85,34 @@ function shareBar(backends) {
   return `<div class="bar">${segments}</div><div class="callouts">${labels}</div>`;
 }
 
+// One row of the clients table
+function clientRow(c) {
+  const status = c.limited
+    ? `<td class="k-limited">LIMITED (${c.dropped} dropped)</td>`
+    : `<td class="k-ok">normal</td>`;
+  return `
+    <tr>
+      <td>${c.ip}</td>
+      <td>${c.requests.toLocaleString()}</td>
+      <td>${c.rps.toFixed(1)}</td>
+      <td>${c.rejected}</td>
+      ${status}
+    </tr>`;
+}
+
+// Total row under the clients, each cell is the sum of its column
+function clientsTotal(clients) {
+  const sum = key => clients.reduce((total, c) => total + c[key], 0);
+  return `
+    <tr>
+      <td>Total</td>
+      <td>${sum("requests").toLocaleString()}</td>
+      <td>${sum("rps").toFixed(1)}</td>
+      <td>${sum("rejected")}</td>
+      <td></td>
+    </tr>`;
+}
+
 function render(s) {
   $("ping").textContent = "Last ping: " + clock(s.now);
 
@@ -96,6 +124,9 @@ function render(s) {
   $("events").innerHTML = events.map(eventRow).join("");
 
   $("share").innerHTML = shareBar(s.backends);
+
+  $("clients").innerHTML = s.clients.map(clientRow).join("");
+  $("clients-total").innerHTML = clientsTotal(s.clients);
 }
 
 async function tick() {

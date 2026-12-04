@@ -46,13 +46,14 @@ class Monitor:
         self.pool = None                    # The newest pool_state event from the controller
         self.served = Counter()             # {backend name: requests it answered}
         self.per_second = {}                # {backend name: Counter({second: requests})} for the graph
-        self.clients = {}                   # {client ip: {"requests": n, "limited": bool, "dropped": n}}
+        self.clients = {}                   # {client ip: {"requests": n, "rejected": n, "limited": bool, "dropped": n}}
+        self.client_per_second = {}         # {client ip: Counter({second: requests})} for each client's req/s
         self.rejected = 0                   # Connections dropped because no backend was healthy
         self.feed = deque(maxlen=FEED_SIZE)
         self.run_started = 0                # time of the last "switch connected", earlier requests belong to an old run
 
     def client(self, ip):
-        return self.clients.setdefault(ip, {"requests": 0, "limited": False, "dropped": 0})
+        return self.clients.setdefault(ip, {"requests": 0, "rejected": 0, "limited": False, "dropped": 0})
 
     def poll_once(self):
         '''
@@ -80,9 +81,12 @@ class Monitor:
             backend = e.get("backend")
             self.served[backend] += 1
             self.per_second.setdefault(backend, Counter())[int(when)] += 1
-            self.client(e.get("client", "?:?").rsplit(":", 1)[0])["requests"] += 1
+            ip = e.get("client", "?:?").rsplit(":", 1)[0]          # "10.77.0.5:52998" -> "10.77.0.5"
+            self.client(ip)["requests"] += 1
+            self.client_per_second.setdefault(ip, Counter())[int(when)] += 1
         elif name == "conn_rejected":
             self.rejected += 1
+            self.client(e["client"].rsplit(":", 1)[0])["rejected"] += 1
             self.add_feed(when, "rejected", f"{e['client']} dropped, no healthy backend")
         elif name == "backend_down":
             self.add_feed(when, "down", f"{e['backend']} is DOWN ({e['healthy_count']} of {e['pool_size']} healthy)")
@@ -103,6 +107,7 @@ class Monitor:
             self.served.clear()
             self.per_second.clear()
             self.clients.clear()
+            self.client_per_second.clear()
             self.rejected = 0
             self.feed.clear()
             self.add_feed(when, "info", f"switch s1 connected (dpid {e['dpid']})")
@@ -128,8 +133,15 @@ class Monitor:
                 backends.append({**b, "served": self.served[b["name"]], "series": series,
                                  "rps": round(sum(recent) / max(len(recent), 1), 1)})
 
+            # Each client's req/s, over the same last RATE_WINDOW full seconds as the backends
+            clients = []
+            for ip, c in sorted(self.clients.items()):
+                counts = self.client_per_second.get(ip, Counter())
+                recent = [counts.get(int(now) - age, 0) for age in range(1, RATE_WINDOW + 1)]
+                clients.append({"ip": ip, **c, "rps": round(sum(recent) / RATE_WINDOW, 1)})
+
             # Prune the per second counters so they dont grow forever
-            for counts in self.per_second.values():
+            for counts in list(self.per_second.values()) + list(self.client_per_second.values()):
                 for second in [s for s in counts if s < int(now) - HISTORY_SECONDS - 5]:
                     del counts[second]
 
@@ -143,7 +155,7 @@ class Monitor:
                 "healthy": sum(1 for b in backends if b["healthy"]),
                 "total_served": sum(self.served.values()),
                 "rejected": self.rejected,
-                "clients": [{"ip": ip, **c} for ip, c in sorted(self.clients.items())],
+                "clients": clients,
                 "feed": list(self.feed),
             }
 

@@ -72,3 +72,6 @@ td.time { color: var(--muted); font-variant-numeric: tabular-nums; }
 .callout { position: absolute; top: 0; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; }
 .callout .line { width: 1px; }
 .empty { color: var(--muted); padding: 8px 0; }
+
+/* Clients table Total row */
+tfoot td { font-weight: 600; border-top: 1px solid #3a4658; }

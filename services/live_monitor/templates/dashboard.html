@@ -25,7 +25,14 @@
   <section class="row cards" id="cards"></section>
   <section class="row bottom">
     <div class="panel"><h2>Share of requests</h2><div id="share"></div></div>
-    <div class="panel"><h2>Clients</h2><table id="clients"></table></div>
+    <div class="panel">
+      <h2>Clients</h2>
+      <table>
+        <thead><tr><th>Client</th><th>Requests</th><th>Req/s</th><th>Rejected</th><th>Status</th></tr></thead>
+        <tbody id="clients"></tbody>
+        <tfoot id="clients-total"></tfoot>
+      </table>
+    </div>
   </section>
 </main>
 </body>
