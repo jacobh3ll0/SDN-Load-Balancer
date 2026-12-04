@@ -78,8 +78,6 @@ class Monitor:
             self.served[backend] += 1
             self.per_second.setdefault(backend, Counter())[int(when)] += 1
             self.client(e.get("client", "?:?").rsplit(":", 1)[0])["requests"] += 1
-        elif name == "conn_assigned":
-            self.add_feed(when, "assigned", f"{e['client']}  ->  {e['backend']}  ({e['policy']}, {e['active']} active)")
         elif name == "conn_rejected":
             self.rejected += 1
             self.add_feed(when, "rejected", f"{e['client']} dropped, no healthy backend")

@@ -10,7 +10,7 @@ header h1 { font-size: 17px; margin: 0; font-weight: 600; }
 #ping { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 main { max-width: 1280px; margin: 0 auto; padding: 16px 24px; }
 .row { display: grid; gap: 16px; margin-bottom: 16px; }
-.row.top { grid-template-columns: 2fr 1fr; height: 416px; }   /* .row.top, the card header is also class="top" */
+.row.top { grid-template-columns: 2fr 1fr; grid-template-rows: 416px; }   /* fixed row so long content scrolls, .row.top because the card header is also class="top" */
 .cards { grid-template-columns: repeat(4, 1fr); }
 .bottom { grid-template-columns: 1fr 1fr; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
@@ -39,3 +39,28 @@ svg.spark { width: 100%; height: 44px; display: block; margin-top: 8px; }
 .down-label { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 4px 12px;
               border-radius: 4px; background: var(--panel); border: 1px solid var(--bad); color: var(--bad);
               font-size: 13px; font-weight: 700; letter-spacing: .08em; }
+
+/* Events panel: heading on top, the table area under it scrolls */
+.events { display: flex; flex-direction: column; }
+.events .scroll { flex: 1; min-height: 0; overflow-y: auto; }
+
+/* Scrollbars in the dashboard colours, a thin grey thumb with no track */
+.scroll { scrollbar-width: thin; scrollbar-color: #3a4658 transparent; }   /* Chrome 121+, Edge, Firefox */
+.scroll::-webkit-scrollbar { width: 8px; }                                   /* Safari and older Chrome */
+.scroll::-webkit-scrollbar-thumb { background: #3a4658; border-radius: 4px; }
+.scroll::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+
+/* Tables (events now, clients later) */
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th { position: sticky; top: 0; background: var(--panel); text-align: left; color: var(--muted);
+     font-weight: 500; font-size: 12px; padding: 0 8px 6px 0; }
+td { padding: 4px 8px 4px 0; border-top: 1px solid var(--line); vertical-align: top; }
+td.time, td[class^="k-"] { white-space: nowrap; }
+td.time { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* Event colours, same as the reference column in the mockup */
+.k-assigned { color: var(--muted); }
+.k-down, .k-rejected { color: var(--bad); }
+.k-up, .k-ok { color: var(--good); }
+.k-limited { color: var(--warn); }
+.k-info { color: var(--info); }

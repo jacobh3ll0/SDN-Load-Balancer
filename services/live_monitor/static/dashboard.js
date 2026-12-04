@@ -39,7 +39,7 @@ function card(b, max) {
         ${badge}
       </div>
       <div class="rps">${b.rps.toFixed(1)} <small>requests / s</small></div>
-      ${spark(b.series, colour, max)}
+      ${spark(b.series.slice(0, -1), colour, max)}
       <div class="stats">
         <div>Active<b>${b.active}</b></div>
         <div>Assigned<b>${b.total.toLocaleString()}</b></div>
@@ -49,11 +49,25 @@ function card(b, max) {
     </div>`;
 }
 
+// One row of the events table, e is {time, kind, text} from the monitor's feed
+function eventRow(e) {
+  return `
+    <tr>
+      <td class="time">${clock(e.time)}</td>
+      <td class="k-${e.kind}">${e.kind.toUpperCase()}</td>
+      <td>${e.text}</td>
+    </tr>`;
+}
+
 function render(s) {
   $("ping").textContent = "Last ping: " + clock(s.now);
 
   const max = Math.max(1, ...s.backends.flatMap(b => b.series));   // same scale for all four sparklines
   $("cards").innerHTML = s.backends.map(b => card(b, max)).join("");
+
+  // ASSIGNED happens on every connection, the node view shows those, so the table keeps only the rarer events
+  const events = s.feed.filter(e => e.kind !== "assigned");
+  $("events").innerHTML = events.map(eventRow).join("");
 }
 
 async function tick() {
