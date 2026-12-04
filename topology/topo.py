@@ -22,10 +22,12 @@ from mininet.topo import Topo
 # Need to set up the project root so our paths work no matter where we launch the script from
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BACKEND_SCRIPT = os.path.join(PROJECT_ROOT, "services", "backend.py")
+WS_BACKEND_SCRIPT = os.path.join(PROJECT_ROOT, "services", "ws_backend.py")
+STATE_STORE_SCRIPT = os.path.join(PROJECT_ROOT, "services", "state_store.py")
 
 # The addresses come from lb_net.py (repo root) so they match the controller and client.py
 sys.path.insert(0, PROJECT_ROOT)
-from lb_net import S1_IP, SUBNET, VIP, host_ip
+from lb_net import S1_IP, STATE_STORE_PORT, SUBNET, VIP, host_ip
 
 
 def subnet_in_use(subnet: str) -> list[str]:
@@ -59,7 +61,11 @@ class LoadBalancerTopo(Topo):
 
 TOPOS = {"lb_topo": (lambda: LoadBalancerTopo())}
 
-def run():
+def start_lab():
+    '''
+    Builds and starts everything (switch, hosts, session store, both services on every backend)
+    Returns what stop_lab needs. Split from run() so a script can drive the lab without the CLI
+    '''
     # Warn before starting if this machine already uses the lab's range, see subnet_in_use
     clash = subnet_in_use(SUBNET)
     if clash:
@@ -77,18 +83,25 @@ def run():
     switch_class = partial(OVSSwitch, datapath="user") if userspace else OVSKernelSwitch
 
     # Throw away the logs from the last run so the live view only shows this one
-    for old in glob.glob("/tmp/h*-events.jsonl") + glob.glob("/tmp/h*-requests.log"):
+    for old in glob.glob("/tmp/h*-events.jsonl") + glob.glob("/tmp/h*-requests.log") + glob.glob("/tmp/h*-ws.log"):
         os.remove(old)
 
     # Raw OpenFlow 1.3 TCP socket to our external OS-Ken process only
     # all backend selection, Proxy ARP, and flow-rule updates are implemented manually in controller/lb_app.py.
     net = Mininet(
         topo=topo,
-        controller=lambda name: RemoteController(name, ip="127.0.0.1", port=6653),
+        controller=None,
         switch=switch_class,
         link=TCLink,
         autoSetMacs=True,
     )
+
+    # With LB_COUNT=2 (or more) s1 connects to that many load balancers, the first on port 6653, the next on 6654 ...
+    # Start them with LB_ID=1, LB_ID=2 ..., see the README. Without it there is one controller like before
+    lb_count = max(int(os.environ.get("LB_COUNT", "1") or 1), 1)
+    for n in range(lb_count):
+        net.addController(f"c{n}", controller=RemoteController, ip="127.0.0.1", port=6653 + n)
+    info(f"*** Connecting s1 to {lb_count} load balancer controller(s), ports 6653-{6653 + lb_count - 1}\n")
 
     net.start()
 
@@ -103,22 +116,39 @@ def run():
     s1 = net.get("s1")
     s1.cmd(f"ifconfig s1 {S1_IP}/24 up")
 
-    # Launch Flask webservers on each backend
+    # The session store the websocket backends keep their state in. It runs here (next to the controller), not in a
+    # host, so it outlives any backend. The backends reach it through s1's address
+    info(f"*** Starting the session state store on port {STATE_STORE_PORT}\n")
+    state_store = subprocess.Popen([sys.executable, STATE_STORE_SCRIPT, str(STATE_STORE_PORT)],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    # Launch both services on each backend: the Flask web service (port 80) and the websocket service (port 8080)
     backends = [net.get(f"h{i}") for i in range(1, 5)]
-    info("*** Starting backend servers on h1-h4\n")
+    info("*** Starting backend servers on h1-h4 (web on 80, websocket on 8080)\n")
     for host in backends:
         cmd = f'"{sys.executable}" "{BACKEND_SCRIPT}" {host.name} > /tmp/{host.name}.log 2>&1 &'
+        host.cmd(cmd)
+        cmd = f'"{sys.executable}" "{WS_BACKEND_SCRIPT}" {host.name} http://{S1_IP}:{STATE_STORE_PORT} > /tmp/{host.name}-ws.log 2>&1 &'
         host.cmd(cmd)
 
     time.sleep(1)
     info(f"*** Topology ready. Virtual IP for controller is {VIP}\n")
 
-    CLI(net)
+    return net, backends, state_store
 
+
+def stop_lab(net, backends, state_store):
     info("*** Stopping backend servers and cleaning up network\n")
     for host in backends:
-        host.cmd("pkill -f backend.py")
+        host.cmd("pkill -f backend.py")      # Matches ws_backend.py too
+    state_store.terminate()
     net.stop()
+
+
+def run():
+    net, backends, state_store = start_lab()
+    CLI(net)
+    stop_lab(net, backends, state_store)
 
 if __name__ == "__main__":
     setLogLevel("info")
