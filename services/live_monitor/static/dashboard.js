@@ -127,20 +127,38 @@ const paper = new joint.dia.Paper({
 const { width: W, height: H } = paper.getComputedSize();
 const BOX_W = W * 0.2, BOX_H = 44;
 
-// One box: a body, a coloured bar along the top (servers only) and two lines of text
+// Body colours for each box state, the same as the mockup
+const PLAIN = { fill: "#1f2733", stroke: "#3a4658" };
+const GREEN = { fill: "rgba(63, 185, 80, .14)", stroke: "var(--good)" };
+const RED   = { fill: "rgba(248, 81, 73, .14)", stroke: "var(--bad)" };
+const AMBER = { fill: "rgba(210, 153, 34, .14)", stroke: "var(--warn)" };
+
+// One box: a body, a coloured bar along the top (servers only), two lines of text,
+// and a red X with a DOWN label that stays hidden until a server goes down
 const Box = joint.dia.Element.define("lb.Box", {
   size: { width: BOX_W, height: BOX_H },
   attrs: {
-    body:   { width: "calc(w)", height: "calc(h)", rx: 6, ry: 6, fill: "#1f2733", stroke: "#3a4658" },
-    accent: { width: "calc(w)", height: 3, fill: "none" },
-    label:  { x: "calc(w/2)", y: "calc(h/2)", textAnchor: "middle", textVerticalAnchor: "middle", lineHeight: "1.4em",
-              fill: "var(--text)", fontSize: 12, fontWeight: 700, fontFamily: "system-ui, sans-serif" },
+    body:     { width: "calc(w)", height: "calc(h)", rx: 6, ry: 6, ...PLAIN },
+    accent:   { width: "calc(w)", height: 3, fill: "none" },
+    label:    { x: "calc(w/2)", y: "calc(h/2)", textAnchor: "middle", textVerticalAnchor: "middle", lineHeight: "1.4em",
+                fill: "var(--text)", fontSize: 12, fontWeight: 700, fontFamily: "system-ui, sans-serif" },
+    down:     { display: "none" },
+    cross:    { d: "M 6 6 L calc(w-6) calc(h-6) M calc(w-6) 6 L 6 calc(h-6)",
+                stroke: "var(--bad)", strokeWidth: 3, strokeLinecap: "round" },
+    downBox:  { x: "calc(w/2-26)", y: "calc(h/2-10)", width: 52, height: 20, rx: 4, fill: "#1f2733", stroke: "var(--bad)" },
+    downText: { x: "calc(w/2)", y: "calc(h/2)", text: "DOWN", textAnchor: "middle", textVerticalAnchor: "middle",
+                fill: "var(--bad)", fontSize: 11, fontWeight: 700, fontFamily: "system-ui, sans-serif" },
   },
 }, {
   markup: [
     { tagName: "rect", selector: "body" },
     { tagName: "rect", selector: "accent" },
     { tagName: "text", selector: "label" },
+    { tagName: "g", selector: "down", children: [        // grouped so one attr shows or hides all three
+      { tagName: "path", selector: "cross" },
+      { tagName: "rect", selector: "downBox" },
+      { tagName: "text", selector: "downText" },
+    ] },
   ],
 });
 
@@ -187,16 +205,31 @@ addLink(nodes.h5, nodes.s1);
 addLink(nodes.h6, nodes.s1);
 ["h1", "h2", "h3", "h4"].forEach(name => addLink(nodes.s1, nodes[name]));
 
-// Fills in the text that comes from the controller: IPs, policy and rate limit
+// Updates the boxes from the controller's state: text, Load balancer status, down servers and limited clients
 function updateNodes(s) {
+  nodes.lb.attr("body", s.controller_online ? GREEN : RED);
   if (s.backends.length === 0) return;                                  // controller hasn't published anything yet
+
   const subnet = s.backends[0].ip.split(".").slice(0, 3).join(".");     // "10.77.0.1" -> "10.77.0", same rule as lb_net.py
   nodes.policy.attr("label/text", `Policy\n(${s.policy})`);
   nodes.rate.attr("label/text", `Rate limit\n(${s.rate_kbps ? s.rate_kbps + " kbit/s" : "off"})`);
   nodes.lb.attr("label/text", `Load balancer\n(${subnet}.100)`);
-  nodes.h5.attr("label/text", `Client h5\n(${subnet}.5)`);
-  nodes.h6.attr("label/text", `Client h6\n(${subnet}.6)`);
-  s.backends.forEach(b => nodes[b.name].attr("label/text", `Web server ${b.name}\n(${b.ip})`));
+
+  ["h5", "h6"].forEach(name => {
+    const ip = `${subnet}.${name.slice(1)}`;                            // "h5" -> "10.77.0.5"
+    nodes[name].attr({
+      label: { text: `Client ${name}\n(${ip})` },
+      body: s.limited.includes(ip) ? AMBER : PLAIN,
+    });
+  });
+
+  s.backends.forEach(b => {
+    nodes[b.name].attr({
+      label: { text: `Web server ${b.name}\n(${b.ip})` },
+      accent: { fill: b.healthy ? `var(--${b.name})` : "var(--bad)" },
+      down: { display: b.healthy ? "none" : "inline" },
+    });
+  });
 }
 
 function render(s) {
