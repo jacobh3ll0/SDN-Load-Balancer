@@ -9,12 +9,15 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Repo root, so "services.live_monitor" can be imported when started with osken-manager
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from os_ken.base import app_manager
 from os_ken.controller import ofp_event
 from os_ken.controller.handler import CONFIG_DISPATCHER, MAIN_DISPATCHER, set_ev_cls
 from os_ken.lib.packet import arp, ether_types, ethernet, ipv4, packet, tcp
 from os_ken.ofproto import ofproto_v1_3
+from services.live_monitor.logging_helpers import generate_log
 
 from health import HealthChecker
 from policies import Backend, ServerPool
@@ -66,6 +69,7 @@ class SDNLoadBalancer(app_manager.OSKenApp):
 
         self.install_rule(datapath, priority=0, match=catch_all_match, actions=send_to_controller)
         self.logger.info("*** Switch %s connected, catch-all rule installed", datapath.id)
+        generate_log("switch_connected", dpid=datapath.id) # live-monitor
 
         # Start the health checks once the switch is up since the backends can only be reached through it
         self.health.start()
@@ -98,6 +102,8 @@ class SDNLoadBalancer(app_manager.OSKenApp):
         Up: nothing to install, select_backend picks it up again for new connections
         '''
         remaining = len(self.pool.get_healthy_backends())
+        generate_log("backend_up" if healthy else "backend_down", backend=backend.name,
+                     healthy_count=remaining, pool_size=len(self.pool.order)) # live-monitor
 
         if not healthy:
             self.remove_backend_flows(backend)
@@ -198,7 +204,7 @@ class SDNLoadBalancer(app_manager.OSKenApp):
         out_port = self.mac_to_port[dpid].get(eth.dst, ofproto.OFPP_FLOOD)
         actions = [parser.OFPActionOutput(out_port)]
 
-        # Install a short lived L2 rule once both MACs are known, 
+        # Install a short lived L2 rule once both MACs are known,
         # this lets future frames between the two hosts bypass the controller and go straight through s1
         if out_port != ofproto.OFPP_FLOOD:
             match = parser.OFPMatch(in_port=in_port, eth_dst=eth.dst, eth_src=eth.src)
@@ -256,10 +262,13 @@ class SDNLoadBalancer(app_manager.OSKenApp):
             backend = self.pool.select_backend()
             if backend is None:
                 self.logger.error("*** LB: no healthy backends, dropped connection from %s:%s", ip.src, segment.src_port)
+                generate_log("conn_rejected", client=f"{ip.src}:{segment.src_port}")
                 return
             self.connections[key] = backend
             self.logger.info("*** LB: %s:%s -> %s (%s, %d active)", ip.src, segment.src_port,
                              backend.name, self.pool.policy, backend.active_connections)
+            generate_log("conn_assigned", client=f"{ip.src}:{segment.src_port}", backend=backend.name,
+                         policy=self.pool.policy, active=backend.active_connections)
 
         # Forward rule: client -> VIP becomes client -> backend
         # Matching the whole 5-tuple means every new connection is balanced on its own
@@ -310,6 +319,12 @@ class SDNLoadBalancer(app_manager.OSKenApp):
             self.pool.release_connection(backend.ip)
             self.logger.info("*** LB: %s:%s closed on %s, %d active", key[0], key[1],
                              backend.name, backend.active_connections)
+            # Counters come from the forward rule only, so this is client -> backend traffic
+            # duration_sec includes the idle wait before the rule expired, so take it off
+            generate_log("conn_closed", client=f"{key[0]}:{key[1]}", backend=backend.name,
+                         active=backend.active_connections, client_packets=msg.packet_count,
+                         client_bytes=msg.byte_count,
+                         duration=max(msg.duration_sec - FLOW_IDLE_TIMEOUT, 0)) # live-monitor
 
     # Main Packet Dispatcher
     @set_ev_cls(ofp_event.EventOFPPacketIn, MAIN_DISPATCHER)

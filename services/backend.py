@@ -9,6 +9,8 @@ import sys
 from flask import Flask, jsonify, request, g
 import time
 import logging
+# services/ is on the path because this file is run as a script from it
+from live_monitor.logging_helpers import generate_log, set_log_file
 
 # Setup the logger for logging requests
 logger = logging.getLogger("backend")
@@ -17,6 +19,7 @@ logger.setLevel(logging.INFO)
 
 app = Flask(__name__)
 HOSTNAME = sys.argv[1] if len(sys.argv) > 1 else socket.gethostname()
+set_log_file(f"/tmp/{HOSTNAME}-events.jsonl") # live-monitor, i.e. /tmp/h1-events.jsonl
 
 # Where the logging gets saved to
 LOGGING_DIR = f"/tmp/{HOSTNAME}-requests.log"
@@ -59,6 +62,11 @@ def log(response):
         sec = (time.time() - g.start) * 1000
         logger.info("%s %s %s %d %.0fms", request.remote_addr, request.method,
                     request.path, response.status_code, sec)
+        # client is ip:port so it matches the controller's conn_assigned/conn_closed events
+        generate_log("request", backend=HOSTNAME,
+                     client=f"{request.remote_addr}:{request.environ.get('REMOTE_PORT')}",
+                     method=request.method, path=request.path,
+                     status=response.status_code, ms=round(sec)) # live-monitor
     return response
 
 
