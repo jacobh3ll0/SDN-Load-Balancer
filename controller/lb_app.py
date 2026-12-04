@@ -22,9 +22,9 @@ from services.live_monitor.logging_helpers import clear_file, generate_log
 
 import lb_config
 from health import HealthChecker
+from lb_net import VIP, host_ip     # Virtual IP that clients connect to (10.0.0.100 unless LB_SUBNET changes it)
 from policies import Backend, ServerPool
 
-VIP = "10.0.0.100"                  # Virtual IP that clients connect to
 VMAC = "00:00:00:00:01:00"          # Virtual MAC we answer ARP requests for the VIP with
 VIP_PORT = 80                       # Only TCP port 80 is load balanced
 LB_PRIORITY = 10                    # Above the L2 learning rules (5), below nothing else we install
@@ -46,10 +46,11 @@ class SDNLoadBalancer(app_manager.OSKenApp):
         # Backends h1-h4, mininet autoSetMacs makes h<i> MAC 00:00:00:00:00:0<i> and the topology puts h<i> on port i
         # Weights only matter for the weighted_round_robin policy, anything not listed in LB_WEIGHTS gets 1
         weights = lb_config.read_weights()
-        backends = [Backend(f"h{i}", f"10.0.0.{i}", f"00:00:00:00:00:0{i}", i, weights.get(f"h{i}", 1)) for i in range(1, 5)]
+        backends = [Backend(f"h{i}", host_ip(i), f"00:00:00:00:00:0{i}", i, weights.get(f"h{i}", 1)) for i in range(1, 5)]
         self.pool = ServerPool(backends, policy=lb_config.read_policy())
         self.health = HealthChecker(self.pool, self.logger, on_change=self.on_backend_change)
         self.logger.info("*** Policy: %s, weights: %s", self.pool.policy, {b.name: b.weight for b in backends})
+        self.logger.info("*** Addresses: VIP %s, backends %s (topology must use the same LB_SUBNET)", VIP, [b.ip for b in backends])
 
         self.datapath = None  # Gets set when s1 connects, we need it to send the flow deletions from the health checker
 

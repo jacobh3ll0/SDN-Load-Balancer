@@ -22,8 +22,10 @@ import threading
 import time
 from collections import Counter
 
+from lb_net import VIP   # same address the controller uses, 10.0.0.100 unless LB_SUBNET is set
+
 p = argparse.ArgumentParser()
-p.add_argument('--vip', default='10.0.0.100')
+p.add_argument('--vip', default=VIP)
 p.add_argument('--port', type=int, default=80)
 p.add_argument('--path', default='/')
 p.add_argument('--method', default='GET', choices=['GET', 'POST'],
