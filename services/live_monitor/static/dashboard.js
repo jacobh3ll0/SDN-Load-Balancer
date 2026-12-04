@@ -113,6 +113,92 @@ function clientsTotal(clients) {
     </tr>`;
 }
 
+// ---------- Node view (JointJS): the graph holds the boxes and links, the paper draws them into #paper ----------
+const graph = new joint.dia.Graph({}, { cellNamespace: joint.shapes });
+const paper = new joint.dia.Paper({
+  el: $("paper"),
+  model: graph,
+  width: "100%",                      // fill the panel, the CSS gives #paper its size
+  height: "100%",
+  interactive: false,                 // view only, boxes can't be dragged around
+  cellViewNamespace: joint.shapes,
+});
+
+const { width: W, height: H } = paper.getComputedSize();
+const BOX_W = W * 0.2, BOX_H = 44;
+
+// One box: a body, a coloured bar along the top (servers only) and two lines of text
+const Box = joint.dia.Element.define("lb.Box", {
+  size: { width: BOX_W, height: BOX_H },
+  attrs: {
+    body:   { width: "calc(w)", height: "calc(h)", rx: 6, ry: 6, fill: "#1f2733", stroke: "#3a4658" },
+    accent: { width: "calc(w)", height: 3, fill: "none" },
+    label:  { x: "calc(w/2)", y: "calc(h/2)", textAnchor: "middle", textVerticalAnchor: "middle", lineHeight: "1.4em",
+              fill: "var(--text)", fontSize: 12, fontWeight: 700, fontFamily: "system-ui, sans-serif" },
+  },
+}, {
+  markup: [
+    { tagName: "rect", selector: "body" },
+    { tagName: "rect", selector: "accent" },
+    { tagName: "text", selector: "label" },
+  ],
+});
+
+// Policy and Rate limit are settings, not machines, so they get the dashed orange pill look
+const PILL = { body: { rx: 18, ry: 18, fill: "rgba(240, 136, 62, .10)", stroke: "var(--config)", strokeDasharray: "4 3" } };
+
+// Adds a box centred at x% across and y% down the paper, the same numbers as the mockup
+function addBox(x, y, text, attrs = {}) {
+  return new Box()
+    .position(x * W / 100 - BOX_W / 2, y * H / 100 - BOX_H / 2)
+    .attr("label/text", text)
+    .attr(attrs)
+    .addTo(graph);
+}
+
+// Links from the settings pills are dotted orange, round caps turn each short dash into a dot
+const CONFIG_LINE = { stroke: "var(--config)", strokeDasharray: "1 5", strokeLinecap: "round" };
+
+// A line between two boxes, grey unless lineAttrs says otherwise
+function addLink(a, b, lineAttrs = {}) {
+  return new joint.shapes.standard.Link()
+    .source(a)
+    .target(b)
+    .attr("line", { stroke: "#3a4658", strokeWidth: 2, targetMarker: null, ...lineAttrs })   // null removes the arrowhead
+    .addTo(graph);
+}
+
+const nodes = {
+  policy: addBox(38, 7, "Policy", PILL),
+  rate:   addBox(62, 7, "Rate limit", PILL),
+  lb:     addBox(50, 34, "Load balancer"),
+  s1:     addBox(50, 60, "OpenFlow Switch\n(s1)"),
+  h5:     addBox(12, 38, "Client h5"),
+  h6:     addBox(12, 66, "Client h6"),
+};
+["h1", "h2", "h3", "h4"].forEach((name, i) => {
+  nodes[name] = addBox(88, 16 + i * 24, `Web server ${name}`, { accent: { fill: `var(--${name})` } });
+});
+
+addLink(nodes.policy, nodes.lb, CONFIG_LINE);
+addLink(nodes.rate, nodes.lb, CONFIG_LINE);
+addLink(nodes.lb, nodes.s1);
+addLink(nodes.h5, nodes.s1);
+addLink(nodes.h6, nodes.s1);
+["h1", "h2", "h3", "h4"].forEach(name => addLink(nodes.s1, nodes[name]));
+
+// Fills in the text that comes from the controller: IPs, policy and rate limit
+function updateNodes(s) {
+  if (s.backends.length === 0) return;                                  // controller hasn't published anything yet
+  const subnet = s.backends[0].ip.split(".").slice(0, 3).join(".");     // "10.77.0.1" -> "10.77.0", same rule as lb_net.py
+  nodes.policy.attr("label/text", `Policy\n(${s.policy})`);
+  nodes.rate.attr("label/text", `Rate limit\n(${s.rate_kbps ? s.rate_kbps + " kbit/s" : "off"})`);
+  nodes.lb.attr("label/text", `Load balancer\n(${subnet}.100)`);
+  nodes.h5.attr("label/text", `Client h5\n(${subnet}.5)`);
+  nodes.h6.attr("label/text", `Client h6\n(${subnet}.6)`);
+  s.backends.forEach(b => nodes[b.name].attr("label/text", `Web server ${b.name}\n(${b.ip})`));
+}
+
 function render(s) {
   $("ping").textContent = "Last ping: " + clock(s.now);
 
@@ -127,6 +213,8 @@ function render(s) {
 
   $("clients").innerHTML = s.clients.map(clientRow).join("");
   $("clients-total").innerHTML = clientsTotal(s.clients);
+
+  updateNodes(s);
 }
 
 async function tick() {
