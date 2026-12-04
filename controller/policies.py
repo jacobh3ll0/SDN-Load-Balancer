@@ -24,6 +24,21 @@ class Backend:
         self.last_state_change = 0.0            # Timestamp of last state change (healthy/unhealthy)
 
 
+class Service:
+    '''
+    One service the VIP offers (for example web on port 80, websockets on port 8080)
+    Every service has its own pool, so a backend can be healthy for one service and down for another
+    The index is part of the flow cookie, see lb_app.cookie_for, so the switch's counters can be told apart per service
+    '''
+    def __init__(self, index: int, name: str, port: int, pool: "ServerPool", idle_timeout: int):
+        self.index = index                      # Position in the service list, 0 for the first
+        self.name = name                        # Short name used in the logs, e.g. "web"
+        self.port = port                        # TCP port clients use on the VIP, also the port on the backends
+        self.pool = pool
+        self.idle_timeout = idle_timeout        # Seconds of silence before s1 removes a connection's rules
+        self.health = None                      # The HealthChecker for this service, set by the controller
+
+
 class ServerPool:
     '''
     Will manage the server pool and implement selection policies manually

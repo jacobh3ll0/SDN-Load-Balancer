@@ -35,3 +35,9 @@ def host_ip(i: int) -> str:
     IP of host h<i>, backends are h1-h4 and clients are h5-h6
     '''
     return f"{SUBNET}.{i}"
+
+
+# Services the VIP offers, told apart by the TCP port the client connects to
+WEB_PORT = 80                   # HTTP service (services/backend.py), also what the health checks call
+WS_PORT = 8080                  # Websocket service (services/ws_backend.py)
+STATE_STORE_PORT = 9000         # Shared session store the websocket backends keep their state in (services/state_store.py)
