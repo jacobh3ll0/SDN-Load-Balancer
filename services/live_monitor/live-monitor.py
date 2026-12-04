@@ -49,6 +49,7 @@ class Monitor:
         self.clients = {}                   # {client ip: {"requests": n, "limited": bool, "dropped": n}}
         self.rejected = 0                   # Connections dropped because no backend was healthy
         self.feed = deque(maxlen=FEED_SIZE)
+        self.run_started = 0                # time of the last "switch connected", earlier requests belong to an old run
 
     def client(self, ip):
         return self.clients.setdefault(ip, {"requests": 0, "limited": False, "dropped": 0})
@@ -74,6 +75,8 @@ class Monitor:
         if name == "pool_state":
             self.pool = e
         elif name == "request":
+            if when < self.run_started:     # backend logs are never cleared, so skip old runs or a monitor restart re-counts them
+                return
             backend = e.get("backend")
             self.served[backend] += 1
             self.per_second.setdefault(backend, Counter())[int(when)] += 1
@@ -95,6 +98,7 @@ class Monitor:
         elif name == "meter_created":
             self.add_feed(when, "info", f"rate limit meter {e['meter']} created for {e['client']} ({e['kbps']} kbit/s)")
         elif name == "switch_connected":
+            self.run_started = when
             # A new run starts here (the controller clears its log on start), so forget the counts from the last one
             self.served.clear()
             self.per_second.clear()

@@ -59,6 +59,32 @@ function eventRow(e) {
     </tr>`;
 }
 
+// Share of requests: one bar split by how many requests each backend served, with a label under each part
+function shareBar(backends) {
+  const total = backends.reduce((sum, b) => sum + b.served, 0);
+  if (total === 0) return `<div class="bar"></div><div class="empty">No requests yet</div>`;
+
+  let start = 0;                 // where the current segment starts, in % of the bar's width
+  let segments = "";
+  let labels = "";
+
+  backends.forEach((b, i) => {
+    const pct = 100 * b.served / total;
+    const colour = `var(--${b.name})`;
+    const lineHeight = i % 2 === 0 ? 8 : 26;    // every other label sits lower so neighbours don't overlap
+
+    segments += `<span style="width: ${pct}%; background: ${colour}"></span>`;
+    labels += `
+      <div class="callout" style="left: ${start + pct / 2}%">
+        <span class="line" style="height: ${lineHeight}px; background: ${colour}"></span>
+        ${b.name}: ${pct.toFixed(1)}%
+      </div>`;
+    start += pct;
+  });
+
+  return `<div class="bar">${segments}</div><div class="callouts">${labels}</div>`;
+}
+
 function render(s) {
   $("ping").textContent = "Last ping: " + clock(s.now);
 
@@ -68,6 +94,8 @@ function render(s) {
   // ASSIGNED happens on every connection, the node view shows those, so the table keeps only the rarer events
   const events = s.feed.filter(e => e.kind !== "assigned");
   $("events").innerHTML = events.map(eventRow).join("");
+
+  $("share").innerHTML = shareBar(s.backends);
 }
 
 async function tick() {
