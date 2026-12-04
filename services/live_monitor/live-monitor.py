@@ -17,7 +17,7 @@ import threading
 import time
 from collections import Counter, deque
 
-from flask import Flask, jsonify, send_from_directory
+from flask import Flask, jsonify, render_template, send_from_directory
 
 import logging_helpers
 
@@ -32,6 +32,7 @@ POLL_INTERVAL = 0.5         # How often the log files are checked for new lines
 STALE_AFTER = 3.5           # Controller counts as offline if its last pool snapshot is older than this (seconds)
 
 app = Flask(__name__)
+app.config["TEMPLATES_AUTO_RELOAD"] = True # forces HTML files to be reloaded when THEY are saved
 
 
 class Monitor:
@@ -160,6 +161,12 @@ def read_logs_forever():
 @app.route("/")
 def index():
     return send_from_directory(HERE, "index.html")
+
+
+# The 'new' dashboard (I'm going to spruce it up)
+@app.route("/v2")
+def dashboard():
+    return render_template("dashboard.html")
 
 
 @app.route("/api/state")

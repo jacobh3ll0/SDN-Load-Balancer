@@ -1,8 +1,59 @@
 const $ = id => document.getElementById(id);
 const clock = t => new Date(t * 1000).toTimeString().slice(0, 8);
 
+// The red X and DOWN label displayed when a backend is down
+const DOWN_X = `
+  <svg class="x" viewBox="0 0 100 100" preserveAspectRatio="none">
+    <line x1="6" y1="6" x2="94" y2="94"/>
+    <line x1="94" y1="6" x2="6" y2="94"/>
+  </svg>
+  <div class="down-label">DOWN</div>`;
+
+// Small line chart of requests per second, drawn in a 120 x 40 box and stretched to fit the card
+function spark(series, colour, max) {
+  const points = series.map((value, i) => {
+    const x = i * 120 / (series.length - 1);
+    const y = 38 - (value / max) * 34;
+    return `${x},${y}`;
+  }).join(" ");
+
+  // Return the svg for use a card
+  return `
+    <svg class="spark" viewBox="0 0 120 40" preserveAspectRatio="none">
+      <polygon points="0,40 ${points} 120,40" fill="${colour}" opacity="0.18"/>
+      <polyline points="${points}" fill="none" stroke="${colour}" stroke-width="1.6" vector-effect="non-scaling-stroke"/>
+    </svg>`;
+}
+
+// A single backend card
+function card(b, max) {
+  const colour = `var(--${b.name})`;
+  const downClass = b.healthy ? "" : "down";
+  const badge = b.healthy ? `<span class="badge up">UP</span>` : "";
+  const cross = b.healthy ? "" : DOWN_X;
+
+  return `
+    <div class="card ${downClass}" style="--accent: ${colour}">
+      <div class="top">
+        <span class="name">${b.name}: ${b.ip}</span>
+        ${badge}
+      </div>
+      <div class="rps">${b.rps.toFixed(1)} <small>requests / s</small></div>
+      ${spark(b.series, colour, max)}
+      <div class="stats">
+        <div>Active<b>${b.active}</b></div>
+        <div>Assigned<b>${b.total.toLocaleString()}</b></div>
+        <div>Weight<b>${b.weight}</b></div>
+      </div>
+      ${cross}
+    </div>`;
+}
+
 function render(s) {
   $("ping").textContent = "Last ping: " + clock(s.now);
+
+  const max = Math.max(1, ...s.backends.flatMap(b => b.series));   // same scale for all four sparklines
+  $("cards").innerHTML = s.backends.map(b => card(b, max)).join("");
 }
 
 async function tick() {
