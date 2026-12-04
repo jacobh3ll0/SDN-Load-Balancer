@@ -12,22 +12,21 @@ It never writes to them, so it can be started or restarted at any time
 '''
 
 import glob
-import os
 import threading
 import time
 from collections import Counter, deque
 
-from flask import Flask, jsonify, render_template, send_from_directory
+from flask import Flask, jsonify, render_template
 
 import logging_helpers
 
-HERE = os.path.dirname(os.path.abspath(__file__))
 CONTROLLER_LOG = "/tmp/log.jsonl"
 BACKEND_LOGS = "/tmp/h*-events.jsonl"
 
 HISTORY_SECONDS = 60        # How much of the per second graph we keep
 RATE_WINDOW = 5             # Requests per second is averaged over this many seconds
 FEED_SIZE = 40              # Events shown in the feed
+ASSIGNMENTS_KEPT = 100      # Recent connection assignments kept for the node view's dots
 POLL_INTERVAL = 0.5         # How often the log files are checked for new lines
 STALE_AFTER = 3.5           # Controller counts as offline if its last pool snapshot is older than this (seconds)
 
@@ -51,6 +50,7 @@ class Monitor:
         self.rejected = 0                   # Connections dropped because no backend was healthy
         self.feed = deque(maxlen=FEED_SIZE)
         self.run_started = 0                # time of the last "switch connected", earlier requests belong to an old run
+        self.assignments = deque(maxlen=ASSIGNMENTS_KEPT)   # [{"time", "client", "backend"}] newest last, for the dots
 
     def client(self, ip):
         return self.clients.setdefault(ip, {"requests": 0, "rejected": 0, "limited": False, "dropped": 0})
@@ -84,6 +84,9 @@ class Monitor:
             ip = e.get("client", "?:?").rsplit(":", 1)[0]          # "10.77.0.5:52998" -> "10.77.0.5"
             self.client(ip)["requests"] += 1
             self.client_per_second.setdefault(ip, Counter())[int(when)] += 1
+        elif name == "conn_assigned":
+            # Kept out of the feed (it would flood it), the node view draws a dot for each one instead
+            self.assignments.append({"time": when, "client": e["client"].rsplit(":", 1)[0], "backend": e["backend"]})
         elif name == "conn_rejected":
             self.rejected += 1
             self.client(e["client"].rsplit(":", 1)[0])["rejected"] += 1
@@ -108,6 +111,7 @@ class Monitor:
             self.per_second.clear()
             self.clients.clear()
             self.client_per_second.clear()
+            self.assignments.clear()
             self.rejected = 0
             self.feed.clear()
             self.add_feed(when, "info", f"switch s1 connected (dpid {e['dpid']})")
@@ -157,6 +161,7 @@ class Monitor:
                 "rejected": self.rejected,
                 "clients": clients,
                 "feed": list(self.feed),
+                "assignments": list(self.assignments),
             }
 
 
@@ -173,12 +178,6 @@ def read_logs_forever():
 
 
 @app.route("/")
-def index():
-    return send_from_directory(HERE, "index.html")
-
-
-# The 'new' dashboard (I'm going to spruce it up)
-@app.route("/v2")
 def dashboard():
     return render_template("dashboard.html")
 

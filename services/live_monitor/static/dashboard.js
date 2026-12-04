@@ -200,10 +200,17 @@ const nodes = {
 
 addLink(nodes.policy, nodes.lb, CONFIG_LINE);
 addLink(nodes.rate, nodes.lb, CONFIG_LINE);
-addLink(nodes.lb, nodes.s1);
-addLink(nodes.h5, nodes.s1);
-addLink(nodes.h6, nodes.s1);
-["h1", "h2", "h3", "h4"].forEach(name => addLink(nodes.s1, nodes[name]));
+
+// Each link points the way the dots travel: clients -> s1 -> load balancer -> s1 -> servers.
+// s1 <-> load balancer is two links drawn on top of each other, one per direction,
+// because sendToken's "reverse" option is broken in JointJS 4.3.5 (it renames calcMode to calc-mode)
+const links = {
+  h5: addLink(nodes.h5, nodes.s1),
+  h6: addLink(nodes.h6, nodes.s1),
+  toLb: addLink(nodes.s1, nodes.lb),
+  fromLb: addLink(nodes.lb, nodes.s1),
+};
+["h1", "h2", "h3", "h4"].forEach(name => links[name] = addLink(nodes.s1, nodes[name]));
 
 // Updates the boxes from the controller's state: text, Load balancer status, down servers and limited clients
 function updateNodes(s) {
@@ -232,6 +239,60 @@ function updateNodes(s) {
   });
 }
 
+// ---------- Moving dots: one per new connection, client -> s1 -> load balancer -> s1 -> server ----------
+const DOT_SPEED = 300;          // pixels per second, so long and short links take the right amount of time
+const MAX_DOTS = 10;            // most dots launched per poll, so a flood doesn't turn the diagram into a smear
+let lastAssigned = null;        // time of the newest assignment already drawn, null until the first poll
+
+// Moves one dot along a list of legs, each leg is [link, backwards], one after another, then calls done().
+// Moved by hand every frame: JointJS's sendToken uses SVG animation, which left dots parked at the
+// paper's top-left corner (the flashing triangle under the heading) instead of on the client links
+function moveDot(colour, legs, done) {
+  if (legs.length === 0) return done && done();
+  const [link, backwards] = legs[0];
+  const view = link.findView(paper);
+  const duration = view.getConnectionLength() / DOT_SPEED * 1000;
+  const dot = joint.V("circle", { r: 5, fill: colour }).appendTo(paper.getLayerNode("cells"));
+  const began = performance.now();
+
+  function frame(now) {
+    const progress = Math.min((now - began) / duration, 1);     // 0 at the start of the leg, 1 at the end
+    const point = view.getPointAtRatio(backwards ? 1 - progress : progress);
+    dot.attr({ cx: point.x, cy: point.y });
+    if (progress < 1) return requestAnimationFrame(frame);
+    dot.remove();
+    moveDot(colour, legs.slice(1), done);
+  }
+  frame(began);       // place it on the link straight away, so it is never drawn at (0, 0)
+}
+
+// One connection: grey up to the load balancer, then the server's colour down to the server and back to the client
+function sendDot(client, backend) {
+  if (!links[client] || !links[backend]) return;
+  moveDot("var(--muted)", [[links[client], false], [links.toLb, false]], () =>
+    moveDot(`var(--${backend})`, [
+      [links.fromLb, false], [links[backend], false],      // load balancer -> s1 -> server
+      [links[backend], true], [links[client], true],       // reply: server -> s1 -> client
+    ]));
+}
+
+// Launches a dot for each connection assigned since the last poll, spaced out like the real ones were
+function launchDots(assignments) {
+  if (lastAssigned === null) {                                   // first poll after page load: don't replay history
+    lastAssigned = assignments.length ? assignments.at(-1).time : 0;
+    return;
+  }
+  const fresh = assignments.filter(a => a.time > lastAssigned);
+  if (fresh.length === 0) return;
+  lastAssigned = fresh.at(-1).time;
+
+  const step = Math.ceil(fresh.length / MAX_DOTS);               // in a flood, only every step-th connection gets a dot
+  fresh.filter((a, i) => i % step === 0).forEach(a => {
+    const delay = (a.time - fresh[0].time) * 1000;               // keep the real gaps between connections
+    setTimeout(() => sendDot("h" + a.client.split(".")[3], a.backend), delay);   // "10.77.0.5" -> "h5"
+  });
+}
+
 function render(s) {
   $("ping").textContent = "Last ping: " + clock(s.now);
 
@@ -248,6 +309,7 @@ function render(s) {
   $("clients-total").innerHTML = clientsTotal(s.clients);
 
   updateNodes(s);
+  launchDots(s.assignments);
 }
 
 async function tick() {
