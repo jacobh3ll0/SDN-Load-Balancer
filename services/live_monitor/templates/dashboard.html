@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SDN Load Balancer</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='dashboard.css') }}">
+<script src="https://cdn.jsdelivr.net/npm/@joint/core@4.3.5/dist/joint.min.js"></script>
+<script src="{{ url_for('static', filename='dashboard.js') }}" defer></script>
+</head>
+<body>
+<header><h1>SDN Load Balancer</h1><span id="ping">Last ping: -</span></header>
+<main>
+  <section class="row top">
+    <div class="panel"><h2>Node view</h2><div id="paper"></div></div>
+    <div class="panel"><h2>Events</h2><table id="events"></table></div>
+  </section>
+  <section class="row cards" id="cards"></section>
+  <section class="row bottom">
+    <div class="panel"><h2>Share of requests</h2><div id="share"></div></div>
+    <div class="panel"><h2>Clients</h2><table id="clients"></table></div>
+  </section>
+</main>
+</body>
+</html>

@@ -1,0 +1,18 @@
+:root {
+  --bg: #0f1419; --panel: #171d25; --line: #263040; --text: #e6edf3; --muted: #8b9bb0;
+  --good: #3fb950; --bad: #f85149; --warn: #d29922; --info: #C678DD; --config: #F0883E;
+  --h1: #CCDBF7; --h2: #4F82BA; --h3: #2D848A; --h4: #A78BFA;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, sans-serif; }
+header { display: flex; align-items: center; height: 56px; padding: 0 20px; border-bottom: 1px solid var(--line); }
+header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+#ping { margin-left: auto; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+main { max-width: 1280px; margin: 0 auto; padding: 16px 24px; }
+.row { display: grid; gap: 16px; margin-bottom: 16px; }
+.top { grid-template-columns: 2fr 1fr; height: 416px; }
+.cards { grid-template-columns: repeat(4, 1fr); }
+.bottom { grid-template-columns: 1fr 1fr; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+.panel h2 { font-size: 13px; margin: 0 0 10px; color: var(--muted); font-weight: 600;
+            text-transform: uppercase; letter-spacing: .05em; }

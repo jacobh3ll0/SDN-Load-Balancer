@@ -1,0 +1,55 @@
+<!-- Library for fancy graph links -->
+<script src="https://cdn.jsdelivr.net/npm/@joint/core@4.3.5/dist/joint.min.js"></script>
+
+<div id="paper"></div>
+
+<script>
+
+
+// Init graph / diagram area (docs call it the paper)
+const graph = new joint.dia.Graph({}, { cellNamespace: joint.shapes });
+
+const paper = new joint.dia.Paper({
+    el: document.getElementById('paper'),
+    model: graph,
+    width: 900,
+    height: 480,
+    background: { color: '#f3f4f6' },
+    cellViewNamespace: joint.shapes //able to make shapes (nodes with this)
+});
+
+// The switch
+const s1 = new joint.shapes.standard.Rectangle();
+s1.position(390, 220); //middle of page
+s1.resize(120, 55);
+s1.attr({
+  body: { fill: "#fdba74" },
+  label: { text: "OpenFlow switch" },
+});
+s1.addTo(graph);
+
+// clients
+
+// backends
+const backends = {};
+
+['h1', 'h2', 'h3', 'h4'].forEach((elem, i) => {
+  const node = new joint.shapes.standard.Rectangle();
+  node.position(120 + i * 180, 60);
+  node.resize(100, 45);
+  node.attr({
+    body: { fill: '#93c5fd' },
+    label: { text: name } }
+  );
+  // draw node
+  node.addTo(graph);
+
+  const link = new joint.shapes.standard.Link();
+  link.source(s1);
+  link.target(node);
+  link.addTo(graph);
+
+  backends[name] = node;
+});
+
+</script>
