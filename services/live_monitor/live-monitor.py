@@ -72,12 +72,12 @@ class Monitor:
         '''
         name = e.get("event_name")
         when = e.get("time", time.time())
+        if when < self.run_started:     # backend logs are never cleared, so skip old runs or a monitor restart re-counts them
+            return
 
         if name == "pool_state":
             self.pool = e
         elif name == "request":
-            if when < self.run_started:     # backend logs are never cleared, so skip old runs or a monitor restart re-counts them
-                return
             backend = e.get("backend")
             self.served[backend] += 1
             self.per_second.setdefault(backend, Counter())[int(when)] += 1
@@ -92,9 +92,9 @@ class Monitor:
             self.client(e["client"].rsplit(":", 1)[0])["rejected"] += 1
             self.add_feed(when, "rejected", f"{e['client']} dropped, no healthy backend")
         elif name == "backend_down":
-            self.add_feed(when, "down", f"{e['backend']} is DOWN ({e['healthy_count']} of {e['pool_size']} healthy)")
+            self.add_feed(when, "down", f"{self.where(e)} is DOWN ({e['healthy_count']} of {e['pool_size']} healthy)")
         elif name == "backend_up":
-            self.add_feed(when, "up", f"{e['backend']} is UP ({e['healthy_count']} of {e['pool_size']} healthy)")
+            self.add_feed(when, "up", f"{self.where(e)} is UP ({e['healthy_count']} of {e['pool_size']} healthy)")
         elif name == "client_limited":
             client = self.client(e["client"])
             client["limited"], client["dropped"] = True, e.get("dropped_packets", 0)
@@ -104,6 +104,15 @@ class Monitor:
             self.add_feed(when, "ok", f"{e['client']} is back under the limit")
         elif name == "meter_created":
             self.add_feed(when, "info", f"rate limit meter {e['meter']} created for {e['client']} ({e['kbps']} kbit/s)")
+        elif name == "lb_master":
+            self.add_feed(when, "master", f"load balancer {e['lb']} is now the master, new connections go to it")
+        elif name == "lb_slave":
+            self.add_feed(when, "slave", f"load balancer {e['lb']} joined as a backup")
+        elif name == "session_resumed":
+            self.add_feed(when, "resumed", f"session {e['session']} ({e['client']}) moved from {e.get('from_backend')} "
+                                           f"to {e['backend']}, carried on at message {e.get('count', 0)}")
+        elif name == "store_unreachable":
+            self.add_feed(when, "error", f"{e['backend']} can't reach the session store (session {e['session']})")
         elif name == "switch_connected":
             self.run_started = when
             # A new run starts here (the controller clears its log on start), so forget the counts from the last one
@@ -114,10 +123,20 @@ class Monitor:
             self.assignments.clear()
             self.rejected = 0
             self.feed.clear()
-            self.add_feed(when, "info", f"switch s1 connected (dpid {e['dpid']})")
+            # With several load balancers this is written when the first one decides it starts a new run,
+            # which can be before s1 has connected, then dpid is None
+            self.add_feed(when, "info", f"switch s1 connected (dpid {e['dpid']})" if e.get("dpid") else "new run started")
 
     def add_feed(self, when, kind, text):
         self.feed.appendleft({"time": when, "kind": kind, "text": text})
+
+    @staticmethod
+    def where(e):
+        '''
+        "web on h2" when the event names its service (each backend runs web and websockets, each with its own health
+        checks, so one dead host gives two DOWN events), just "h2" from a controller that has a single service
+        '''
+        return f"{e['service']} on {e['backend']}" if e.get("service") else e["backend"]
 
     def snapshot(self):
         '''

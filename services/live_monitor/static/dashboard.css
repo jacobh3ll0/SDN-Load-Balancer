@@ -64,8 +64,9 @@ td.time { color: var(--muted); font-variant-numeric: tabular-nums; }
 
 /* Event colours, same as the reference column in the mockup */
 .k-assigned { color: var(--muted); }
-.k-down, .k-rejected { color: var(--bad); }
-.k-up, .k-ok { color: var(--good); }
+.k-down, .k-rejected, .k-error { color: var(--bad); }
+.k-up, .k-ok, .k-resumed { color: var(--good); }
+.k-master, .k-slave { color: var(--config); }       /* orange like the policy and rate limit pills, it's the load balancer itself */
 .k-limited { color: var(--warn); }
 .k-info { color: var(--info); }
 
