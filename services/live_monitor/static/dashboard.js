@@ -29,7 +29,11 @@ function spark(series, colour, max) {
 function card(b, max) {
   const colour = `var(--${b.name})`;
   const downClass = b.healthy ? "" : "down";
-  const badge = b.healthy ? `<span class="badge up">UP</span>` : "";
+  // One badge per service (WEB, WS), red when that service is down. A controller with one service sends none, so show UP
+  const services = Object.entries(b.services || {});
+  const badge = services.length
+    ? `<span>${services.map(([name, up]) => `<span class="badge ${up ? "up" : "down"}">${name.toUpperCase()}</span>`).join(" ")}</span>`
+    : b.healthy ? `<span class="badge up">UP</span>` : "";
   const cross = b.healthy ? "" : DOWN_X;
 
   return `

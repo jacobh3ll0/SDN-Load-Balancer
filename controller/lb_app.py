@@ -8,6 +8,7 @@ The VIP offers more than one service (web on port 80, websockets on port 8080), 
 Several copies of this controller can run side by side, see ha.py
 '''
 import os
+import signal
 import sys
 import time
 from functools import partial
@@ -57,6 +58,9 @@ class SDNLoadBalancer(app_manager.OSKenApp):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # os-ken's green threads catch KeyboardInterrupt, so a Ctrl-C during a flood was logged and ignored.
+        # SIG_DFL lets the kernel end the process instead
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
         self.mac_to_port = {}  # {dpid: {mac: port}} for each switch
 
         # Backends h1-h4, mininet autoSetMacs makes h<i> MAC 00:00:00:00:00:0<i> and the topology puts h<i> on port i
@@ -214,8 +218,9 @@ class SDNLoadBalancer(app_manager.OSKenApp):
 
     def on_ha_decision(self, fresh):
         '''
-        Called once, after the listening period. If no other load balancer was alive this is a new run, so start the
-        live view log from scratch like a single load balancer does. Otherwise we joined a run that is going, leave its log alone
+        Called once, after the listening period. If nobody was master and this is the lowest id alive, this load balancer
+        starts a new run, so start the live view log from scratch like a single load balancer does. Otherwise we joined a run
+        that is going (or another load balancer is starting it), leave its log alone
         '''
         if fresh:
             clear_file()

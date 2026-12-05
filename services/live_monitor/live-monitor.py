@@ -29,6 +29,7 @@ FEED_SIZE = 40              # Events shown in the feed
 ASSIGNMENTS_KEPT = 100      # Recent connection assignments kept for the node view's dots
 POLL_INTERVAL = 0.5         # How often the log files are checked for new lines
 STALE_AFTER = 3.5           # Controller counts as offline if its last pool snapshot is older than this (seconds)
+STORE_ERROR_GAP = 10        # store_unreachable events closer together than this share one feed row
 
 app = Flask(__name__)
 app.config["TEMPLATES_AUTO_RELOAD"] = True # forces HTML files to be reloaded when THEY are saved
@@ -51,6 +52,7 @@ class Monitor:
         self.feed = deque(maxlen=FEED_SIZE)
         self.run_started = 0                # time of the last "switch connected", earlier requests belong to an old run
         self.assignments = deque(maxlen=ASSIGNMENTS_KEPT)   # [{"time", "client", "backend"}] newest last, for the dots
+        self.store_errors = {}              # {backend: (its ERROR feed row, count, time of the last one)}
 
     def client(self, ip):
         return self.clients.setdefault(ip, {"requests": 0, "rejected": 0, "limited": False, "dropped": 0})
@@ -112,7 +114,14 @@ class Monitor:
             self.add_feed(when, "resumed", f"session {e['session']} ({e['client']}) moved from {e.get('from_backend')} "
                                            f"to {e['backend']}, carried on at message {e.get('count', 0)}")
         elif name == "store_unreachable":
-            self.add_feed(when, "error", f"{e['backend']} can't reach the session store (session {e['session']})")
+            # Logged once per websocket message while the store is down, so one outage is one row that counts up
+            backend = e["backend"]
+            row, count, last = self.store_errors.get(backend, (None, 0, 0))
+            if when - last > STORE_ERROR_GAP:
+                row, count = self.add_feed(when, "error", ""), 0
+            count += 1
+            row["text"] = f"{backend} can't reach the session store (failed {count}x, last for session {e['session']})"
+            self.store_errors[backend] = (row, count, when)
         elif name == "switch_connected":
             self.run_started = when
             # A new run starts here (the controller clears its log on start), so forget the counts from the last one
@@ -121,6 +130,7 @@ class Monitor:
             self.clients.clear()
             self.client_per_second.clear()
             self.assignments.clear()
+            self.store_errors.clear()
             self.rejected = 0
             self.feed.clear()
             # With several load balancers this is written when the first one decides it starts a new run,
@@ -128,7 +138,9 @@ class Monitor:
             self.add_feed(when, "info", f"switch s1 connected (dpid {e['dpid']})" if e.get("dpid") else "new run started")
 
     def add_feed(self, when, kind, text):
-        self.feed.appendleft({"time": when, "kind": kind, "text": text})
+        row = {"time": when, "kind": kind, "text": text}
+        self.feed.appendleft(row)
+        return row
 
     @staticmethod
     def where(e):
@@ -147,6 +159,12 @@ class Monitor:
             pool = self.pool or {}
             online = bool(pool) and now - pool.get("time", 0) < STALE_AFTER
 
+            # {backend name: {service name: healthy}}, so a card can show a websocket-only outage
+            health = {}
+            for service in pool.get("services", []):
+                for sb in service["backends"]:
+                    health.setdefault(sb["name"], {})[service["name"]] = sb["healthy"]
+
             backends = []
             for b in pool.get("backends", []):
                 counts = self.per_second.get(b["name"], Counter())
@@ -154,7 +172,8 @@ class Monitor:
                 # The newest second is still filling up, so the rate skips it
                 recent = series[-RATE_WINDOW - 1:-1]
                 backends.append({**b, "served": self.served[b["name"]], "series": series,
-                                 "rps": round(sum(recent) / max(len(recent), 1), 1)})
+                                 "rps": round(sum(recent) / max(len(recent), 1), 1),
+                                 "services": health.get(b["name"], {})})
 
             # Each client's req/s, over the same last RATE_WINDOW full seconds as the backends
             clients = []

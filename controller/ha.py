@@ -89,7 +89,9 @@ class HAGroup:
         alive = self.alive_peers()
         if not self.decided:
             self.decided = True
-            self.on_decision(fresh=not alive)
+            # A new run if nobody is master yet and I'm the lowest id alive (the same test as promoting below),
+            # so exactly one load balancer clears the log however close together they were started
+            self.on_decision(fresh="master" not in alive.values() and self.my_id == min(list(alive) + [self.my_id]))
 
         masters = [pid for pid, role in alive.items() if role == "master"]
         if self.role == "master":
